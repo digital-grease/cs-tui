@@ -2005,7 +2005,7 @@ impl App {
         };
         let target = Size::new(inner.width, inner.height);
         let mut slot = self.image_modal_proto.borrow_mut();
-        let stale = slot.as_ref().map_or(true, |(_, built)| *built != target);
+        let stale = slot.as_ref().is_none_or(|(_, built)| *built != target);
         if stale {
             match super::images::decode_bounded(bytes).and_then(|img| {
                 picker

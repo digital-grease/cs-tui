@@ -70,10 +70,11 @@ jobs:
       # permissions beyond the workflow's `contents: read`.
       #
       # Vulnerabilities fail the job; `unsound` and `unmaintained` warnings are
-      # reported but do not. That is not laxness: `lru` is currently flagged
-      # unsound and reaches us only through `ratatui-core`, which pins the
-      # major version, so denying warnings would paint this job red over
-      # something no change of ours can fix. Vulnerabilities are the line that
-      # can actually be held.
+      # reported but do not. That is not laxness: those warnings land on crates
+      # that reach us transitively, whose major version a dependency pins, so
+      # denying them would paint this job red over something no change of ours
+      # can fix. `lru` (unsound, via `ratatui-core`) sat here for months until
+      # an upstream bump cleared it. Vulnerabilities are the line that can
+      # actually be held.
       - name: cargo audit
         run: cargo audit

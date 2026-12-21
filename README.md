@@ -104,7 +104,7 @@ Every archive has a matching `.sha256` file next to it if you want to verify the
 download.
 
 To build from source, which is only needed for changes that are not in a release
-yet, requires Rust 1.81+ (stable; see `rust-toolchain.toml`):
+yet, requires Rust 1.90+ (stable; see `rust-toolchain.toml`):
 
 ```sh
 cargo build --release

@@ -164,10 +164,11 @@ async fn run() -> Result<()> {
         None
     } else {
         // Pin the capability-query timeout: ratatui-image's default rose to
-        // 2000ms in v11, so set it explicitly to preserve the prior ~1s ceiling
-        // on terminals that never answer the query.
+        // 2000ms in v11, so set it explicitly to keep a ~1s ceiling on
+        // terminals that never answer the query. Since v12 it bounds the whole
+        // query rather than each read, which is what a ceiling should mean.
         let query_opts = ratatui_image::picker::cap_parser::QueryStdioOptions {
-            timeout: std::time::Duration::from_millis(1000),
+            timeout_ms: 1000,
             ..Default::default()
         };
         match ratatui_image::picker::Picker::from_query_stdio_with_options(query_opts) {
@@ -270,9 +271,7 @@ fn version_line(config: Option<&Path>) -> String {
         .map(Path::to_path_buf)
         .or_else(Config::default_path)
         .filter(|p| p.exists())
-        .map_or(true, |p| {
-            Config::load_reporting(&p).0.to_runtime().update_check
-        });
+        .is_none_or(|p| Config::load_reporting(&p).0.to_runtime().update_check);
     let last_seen = checks.then(|| Prefs::peek().last_seen_version).flatten();
     update::version_line(update::current_version(), last_seen.as_deref())
 }

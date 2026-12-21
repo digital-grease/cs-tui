@@ -5,7 +5,7 @@ members = ["crates/cs-api", "crates/cs-tui"]
 [workspace.package]
 version = "0.8.0"
 edition = "2021"
-rust-version = "1.81"
+rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/digital-grease/cs-tui"
 authors = ["digitalgrease"]
@@ -15,14 +15,18 @@ authors = ["digitalgrease"]
 tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "signal", "process", "net"] }
 tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip"] }
+# `rustls` is reqwest 0.13's TLS feature (it was `rustls-tls`): the aws-lc-rs
+# crypto backend, which rustls itself now prefers (its ring provider is
+# deprecated), and the operating system's certificate store via
+# rustls-platform-verifier. `query` became opt-in in 0.13.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "gzip", "query"] }
 url = "2.5"
-base64 = "0.22"
+base64 = "0.23"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.0"
 
 # Errors + tracing
 thiserror = "2"
@@ -34,16 +38,16 @@ tracing-appender = "0.2"
 # TUI
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
-ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 # Markdown
-pulldown-cmark = { version = "0.12", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 unicode-width = "0.2"
 
 # CLI + config
 clap = { version = "4.5", features = ["derive", "env"] }
-directories = "5"
+directories = "6"
 
 # Time
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde"] }

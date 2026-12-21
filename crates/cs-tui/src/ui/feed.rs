@@ -521,7 +521,7 @@ impl FeedScreen {
                         let target = Size::new(cols, rows);
                         let stale = protocols
                             .get(&url)
-                            .map_or(true, |(_, built)| *built != target);
+                            .is_none_or(|(_, built)| *built != target);
                         if stale {
                             if let Some(raw) = bytes.get(&url) {
                                 match super::images::decode_bounded(raw).and_then(|img| {

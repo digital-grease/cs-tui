@@ -1108,7 +1108,7 @@ impl CircScreen {
                 CircMessageUpdate::Full(m) if !m.id.is_empty() => Some(m),
                 _ => None,
             })
-            .filter(|m| muted.map_or(true, |set| !set.contains(&m.username.trim().to_lowercase())))
+            .filter(|m| muted.is_none_or(|set| !set.contains(&m.username.trim().to_lowercase())))
             .filter(|m| !messages.items.iter().any(|held| held.id == m.id))
             .count()
     }
@@ -2208,7 +2208,7 @@ impl CircScreen {
                         // this crate's MSRV.
                         let stale = protocols
                             .get(&url)
-                            .map_or(true, |(_, built)| *built != target);
+                            .is_none_or(|(_, built)| *built != target);
                         if stale {
                             if let Some(raw) = bytes.get(&url) {
                                 match super::images::decode_bounded(raw).and_then(|img| {

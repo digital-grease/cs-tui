@@ -20,7 +20,7 @@
 //! overlays the links after the paragraph is drawn. They're split so the caller
 //! can hand the lines to the (consuming) `Paragraph` in between.
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
@@ -108,7 +108,7 @@ pub fn linkify_run(buf: &mut Buffer, x: u16, y: u16, url: &str, max_cols: u16) -
     }
     for sx in (x + 1)..cx {
         if let Some(cell) = buf.cell_mut((sx, y)) {
-            cell.set_skip(true);
+            cell.set_diff_option(CellDiffOption::Skip);
         }
     }
     cx - x
@@ -365,11 +365,14 @@ mod tests {
 
         // The remaining covered cells are skipped so the diff won't redraw them.
         for x in 1..cols {
-            assert!(buf.cell((x, 0)).unwrap().skip, "cell {x} is skipped");
+            assert!(
+                buf.cell((x, 0)).unwrap().diff_option == CellDiffOption::Skip,
+                "cell {x} is skipped"
+            );
         }
         // The cell just past the link is untouched (not skipped).
         assert!(
-            !buf.cell((cols, 0)).unwrap().skip,
+            buf.cell((cols, 0)).unwrap().diff_option != CellDiffOption::Skip,
             "cell past the link is live"
         );
     }

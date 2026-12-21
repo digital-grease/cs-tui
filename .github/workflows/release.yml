@@ -48,6 +48,12 @@ jobs:
     needs: create-release
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    # TLS goes through rustls on aws-lc-rs (reqwest 0.13's default), whose
+    # aws-lc-sys assembles with NASM on Windows x86-64. The runner has no NASM,
+    # so use the prebuilt objects aws-lc-sys ships for exactly this case. Read
+    # only on that target; every other leg ignores it.
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -74,8 +80,8 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # The static musl target needs a musl C toolchain because `ring` (our TLS
-      # backend) compiles a little C. This sets up musl-gcc + the linker/CC env
+      # The static musl target needs a musl C toolchain because `aws-lc-sys`
+      # (under our TLS backend) compiles C. This sets up musl-gcc + the linker/CC env
       # so the build below uses cargo on the host instead of falling back to
       # cross/Docker. The native gnu, macOS, and Windows legs don't need it.
       - name: Set up musl toolchain

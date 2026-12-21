@@ -33,7 +33,7 @@
 //! [`super::hyperlink::osc8`], which strips control characters out of both the
 //! URL and the label first.
 use cs_api::{AudioAttachment, CircMessage, CmailMessage, MessageExtras};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -1626,7 +1626,7 @@ fn linkify_chip(buf: &mut Buffer, run: &ChipRun, url: &str) -> bool {
     cell.set_symbol(&sequence);
     for cx in (run.x + 1)..run.x.saturating_add(run.cells) {
         if let Some(cell) = buf.cell_mut((cx, run.y)) {
-            cell.set_skip(true);
+            cell.set_diff_option(CellDiffOption::Skip);
         }
     }
     true
@@ -2840,9 +2840,15 @@ mod tests {
             "the first cell carries the whole atomic sequence",
         );
         for x in 3..(2 + IMAGE_CHIP.len() as u16) {
-            assert!(buf.cell((x, 1)).unwrap().skip, "cell {x} is skipped");
+            assert!(
+                buf.cell((x, 1)).unwrap().diff_option == CellDiffOption::Skip,
+                "cell {x} is skipped"
+            );
         }
-        assert!(!buf.cell((1, 1)).unwrap().skip, "the indent is untouched");
+        assert!(
+            buf.cell((1, 1)).unwrap().diff_option != CellDiffOption::Skip,
+            "the indent is untouched"
+        );
     }
 
     #[test]

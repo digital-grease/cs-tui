@@ -623,7 +623,7 @@ fn wave_crest(i: usize, frame: usize) -> bool {
 /// Deterministic in `(i, frame)`, so the same frame always renders identically
 /// and a redraw for any other reason does not reshuffle the message.
 fn glitch_hit(i: usize, frame: usize) -> bool {
-    noise(i, frame, 0) % 5 == 0
+    noise(i, frame, 0).is_multiple_of(5)
 }
 
 /// Mask a row for an unrevealed `spoiler`.
