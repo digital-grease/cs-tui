@@ -697,7 +697,6 @@ impl EditorScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::compose::EntrySnapshot;
     use crossterm::event::{KeyEventKind, KeyEventState};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -1369,7 +1368,7 @@ mod tests {
             EditorPurpose::EditBody {
                 kind: ComposeKind::EditEntry {
                     post_id: "p1".into(),
-                    original: EntrySnapshot::default(),
+                    original: Box::default(),
                 },
             },
             "body",

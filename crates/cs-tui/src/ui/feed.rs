@@ -665,6 +665,9 @@ fn entry_height(entry: &Entry, image_rows: u16) -> u16 {
         {
             rows += 1;
         }
+        if entry.event.is_some() {
+            rows += 1; // the event line
+        }
     }
     rows += image_rows;
     if !crate::config::get().compact {
@@ -742,6 +745,15 @@ fn entry_item(entry: &Entry, width: u16, theme: &Theme, image_rows: u16) -> List
             super::markdown::content_preview(&entry.content, crate::config::get().preview_length);
         if !snippet.is_empty() {
             lines.push(Line::from(Span::styled(snippet, theme.base())));
+        }
+        // v0.9.8 § Events: what and when, so an event can be spotted from
+        // the list. Masked with the rest behind a content warning.
+        if let Some(event) = &entry.event {
+            lines.push(super::event::list_line(
+                event,
+                time::OffsetDateTime::now_utc(),
+                theme,
+            ));
         }
     }
 

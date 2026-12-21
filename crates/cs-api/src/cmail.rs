@@ -1,14 +1,15 @@
-//! C-Mail REST endpoints (`/v1/cmail`, API v0.8.4).
+//! C-Mail REST endpoints (`/v1/cmail`, API v0.9.8).
 //!
 //! C-Mail is Cyberspace's private 1:1 messaging. REST covers starting/loading
-//! conversations, sending/marking messages and publishing the typing indicator
-//! (§ Typing Indicator); live updates come from RTDB using the `idToken` +
-//! `rtdbUrl` returned by auth.
+//! conversations, sending, deleting (v0.9.8) and marking messages, and
+//! publishing the typing indicator (§ Typing Indicator); live updates come from
+//! RTDB using the `idToken` + `rtdbUrl` returned by auth.
 //!
 //! Two RTDB nodes back a conversation (§ Reading in real time):
 //! `dm_messages/<conversationId>` for the messages themselves, decoded by
-//! [`messages_from_rtdb_event`], and `dm_presence/<conversationId>` for the live
-//! typing indicator, decoded by [`cmail_presence_updates_from_rtdb_event`].
+//! [`cmail_message_updates_from_rtdb_event`], and
+//! `dm_presence/<conversationId>` for the live typing indicator, decoded by
+//! [`cmail_presence_updates_from_rtdb_event`].
 use std::time::Duration;
 
 use reqwest::Method;
@@ -115,12 +116,87 @@ pub struct CmailMessage {
     pub timestamp: i64,
     /// The optional attachment and formatting fields shared with cIRC
     /// (§ Message fields): `imageUrl`, `gifUrl`, `audioAttachment`, `style` and
-    /// the `/me` + `/dice` + `/8ball` + `/fortune` flags.
+    /// the command-result flags.
     ///
-    /// [`MessageExtras::deleted`] is cIRC-only, so it is never set here: C-Mail
-    /// has no delete endpoint in v0.8.4.
+    /// [`MessageExtras::deleted`] is set on a message its sender deleted
+    /// (v0.9.8 § Delete a Message): `content` is then `[DELETED]` and every
+    /// other extra is gone, exactly as in cIRC. The § Message fields table
+    /// still calls the flag cIRC-only; § Read a Conversation and § Delete a
+    /// Message, which are newer, say otherwise.
     #[serde(flatten)]
     pub extras: MessageExtras,
+}
+
+/// Response from `DELETE /v1/cmail/:conversationId/messages/:messageId`
+/// (v0.9.8 § Delete a Message).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmailDeleteResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub conversation_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub message_id: String,
+    /// Always `true` on success: the message is now a tombstone.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub deleted: bool,
+}
+
+/// The fields of a C-Mail message that can change after it was sent, as an
+/// RTDB `patch` carries them.
+///
+/// C-Mail has no edits, so the only change there is is a delete (v0.9.8): the
+/// content becomes `[DELETED]` and the extras are stripped. Everything else a
+/// patch might restate is ignored rather than merged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmailMessagePatch {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub deleted: Option<bool>,
+}
+
+impl CmailMessagePatch {
+    /// Whether the patch changes nothing this client models.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Merge the patch into `message`. A patch that sets `deleted` clears the
+    /// extras rather than leaving them, because the server strips every
+    /// image, GIF, song, style and command result when it deletes, and a
+    /// tombstone must not render the picture the message used to carry.
+    pub fn apply_to(&self, message: &mut CmailMessage) {
+        if let Some(content) = &self.content {
+            message.content.clone_from(content);
+        }
+        if self.deleted == Some(true) {
+            message.extras = MessageExtras {
+                deleted: true,
+                ..MessageExtras::default()
+            };
+        }
+    }
+}
+
+/// One change to a conversation from the `dm_messages/<conversationId>`
+/// stream (§ Reading in real time: "Merge events into your local view by
+/// `path`").
+// Transient: one stream event's worth, consumed as soon as it is merged, so
+// the size gap between a whole message and a patch is not worth a box (the
+// same call `CircMessageUpdate` makes).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum CmailMessageUpdate {
+    /// A whole message: append it, or replace the copy with the same id.
+    Full(CmailMessage),
+    /// A change to the message with this id. Merge it into the copy you hold;
+    /// if you hold none, drop it rather than inserting a half-message.
+    Partial {
+        id: String,
+        patch: CmailMessagePatch,
+    },
 }
 
 /// A C-Mail conversation summary.
@@ -497,9 +573,10 @@ impl Client {
     ///
     /// Slash commands are expanded server-side (§ Commands), so `content` is
     /// sent as typed and nothing here second-guesses it. C-Mail understands
-    /// `/me`, the emotes, `/dice`, `/8ball`, `/fortune`, `/gif`, `/song`, the
-    /// text styles and `/help`; `/art` and the `/mute` family are cIRC-only and
-    /// come back as a `400` from the server.
+    /// `/me`, the emotes, `/dice`, `/coin`, `/spin`, `/8ball`, `/fortune`,
+    /// `/tarot`, `/gif`, `/song`, `/art`, the text styles and `/help` (v0.9.8);
+    /// the `/mute` family and `/localtime` are cIRC-only and come back as a
+    /// `400` from the server.
     ///
     /// `content` may carry line breaks since v0.9.1, up to
     /// [`crate::MAX_MESSAGE_LINES`]. The server folds anything past that into
@@ -519,6 +596,35 @@ impl Client {
             &path,
             &[],
             Some(&body),
+        )
+        .await
+    }
+
+    /// `DELETE /v1/cmail/:conversationId/messages/:messageId`, delete a
+    /// message you sent (v0.9.8 § Delete a Message).
+    ///
+    /// The same soft delete as cIRC's: the message stays in the conversation
+    /// as `[DELETED]` with `deleted: true` and its extras stripped, under your
+    /// name and the original timestamp. If it was the latest message, both
+    /// sides' conversation lists show `[DELETED]` as the last message.
+    ///
+    /// **It cannot be undone.** Failures arrive as [`ApiError::Api`]:
+    /// `409 CONFLICT` when it was already deleted, `403 FORBIDDEN` for the
+    /// other person's message, `404 NOT_FOUND` for an unknown id.
+    ///
+    /// Rate limit: 5/min, 30/day.
+    pub async fn delete_cmail_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<CmailDeleteResponse> {
+        let path = format!("/v1/cmail/{conversation_id}/messages/{message_id}");
+        self.request::<CmailDeleteResponse, ()>(
+            EndpointKey::CmailDeleteMessage,
+            Method::DELETE,
+            &path,
+            &[],
+            None,
         )
         .await
     }
@@ -609,8 +715,72 @@ fn next_cursor_fallback(messages: &[CmailMessage], limit: u32) -> Option<String>
     messages.first().map(|m| m.timestamp.to_string())
 }
 
+/// Decode one RTDB `put`/`patch` event on a `dm_messages/<conversationId>`
+/// subscription into the changes it carries: whole messages, and patches to
+/// messages already held (a delete, since v0.9.8).
+///
+/// The same three path shapes the cIRC decoder handles: the root (`/`, a map
+/// keyed by message id), one message (`/<msgId>`), and one field of one
+/// message (`/<msgId>/<field>`). A payload that carries a sender and a time is
+/// a whole message, [`CmailMessageUpdate::Full`], whether it came as a `put`
+/// or a `patch`: C-Mail has no edits, so nothing but a new message restates
+/// both. A partial object or a leaf write is [`CmailMessageUpdate::Partial`].
+/// `null` payloads and patches that change nothing this client models yield
+/// nothing. `kind` is taken for symmetry with the other decoders and because
+/// the stream hands it over, but here the payload decides.
+#[must_use]
+pub fn cmail_message_updates_from_rtdb_event(
+    _kind: SseEventKind,
+    path: &str,
+    data: &Value,
+) -> Vec<CmailMessageUpdate> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match segments.as_slice() {
+        // § Reading in real time: "each new message is another `put`/`patch`".
+        // A root patch replaces each child it names outright, so its children
+        // read like a put's.
+        [] => match data {
+            Value::Object(map) => map
+                .iter()
+                .filter_map(|(id, value)| cmail_message_update(false, id, value))
+                .collect(),
+            _ => Vec::new(),
+        },
+        // Below a message, a patch merges. C-Mail has no edits, so one that
+        // carries a sender and a time is a message being written for the
+        // first time, and is read whole for the same reason; anything less is
+        // a change to a message already held (a delete).
+        [id] => cmail_message_update(false, id, data).into_iter().collect(),
+        [id, field] => {
+            let mut object = Map::with_capacity(1);
+            object.insert((*field).to_string(), data.clone());
+            cmail_message_update(true, id, &Value::Object(object))
+                .into_iter()
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn cmail_message_update(partial: bool, id: &str, value: &Value) -> Option<CmailMessageUpdate> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    if !partial && is_whole_message(map) {
+        return message_from_rtdb_value(id, value).map(CmailMessageUpdate::Full);
+    }
+    let patch: CmailMessagePatch = serde_json::from_value(value.clone()).ok()?;
+    (!patch.is_empty()).then(|| CmailMessageUpdate::Partial {
+        id: id.to_string(),
+        patch,
+    })
+}
+
 /// Parse the messages carried by an RTDB `put`/`patch` event on a
 /// `dm_messages/<conversationId>` subscription into [`CmailMessage`]s.
+///
+/// Whole messages only; [`cmail_message_updates_from_rtdb_event`] also reports
+/// the patches this drops, which is what a delete looks like.
 ///
 /// Firebase keys each message by id, so the id is the map key (root events) or
 /// the final path segment (single-message events), not a field in the payload —
@@ -652,11 +822,9 @@ fn message_from_rtdb_value(id: &str, value: &Value) -> Option<CmailMessage> {
 /// fields of one.
 ///
 /// Every stored message carries a sender and a `timestamp`, so a payload missing
-/// either is a partial patch. C-Mail has no edits and no deletions in v0.8.4, so
-/// there is nothing to merge and the patch is dropped: a caller that replaces by
-/// id keeps the copy it already holds instead of overwriting it with a
-/// mostly-default message. (cIRC needs the same guard for real, since its delete
-/// tombstone arrives exactly this way.)
+/// either is a partial patch, which must be merged into the copy already held
+/// rather than replace it with a mostly-default message. Since v0.9.8 that is
+/// how a delete can arrive.
 fn is_whole_message(map: &Map<String, Value>) -> bool {
     let has_sender = ["senderId", "senderUid", "senderUsername"]
         .iter()
@@ -1078,8 +1246,141 @@ mod tests {
         assert_eq!(msg.extras, MessageExtras::default());
         assert!(!msg.extras.has_attachment());
         assert!(!msg.extras.is_art());
-        // `deleted` is cIRC-only; a C-Mail message never sets it.
         assert!(!msg.extras.deleted);
+    }
+
+    #[test]
+    fn a_deleted_message_reads_as_a_tombstone() {
+        // v0.9.8 § Read a Conversation: "`deleted: true` on a message its
+        // sender deleted".
+        let msg: CmailMessage = serde_json::from_str(
+            r#"{"id":"m1","senderId":"u1","senderUsername":"me","content":"[DELETED]","timestamp":1,"deleted":true}"#,
+        )
+        .unwrap();
+        assert!(msg.extras.deleted);
+    }
+
+    #[test]
+    fn the_delete_response_decodes() {
+        let r: CmailDeleteResponse =
+            serde_json::from_str(r#"{"conversationId":"c1","messageId":"m1","deleted":true}"#)
+                .unwrap();
+        assert_eq!(
+            r,
+            CmailDeleteResponse {
+                conversation_id: "c1".into(),
+                message_id: "m1".into(),
+                deleted: true,
+            }
+        );
+    }
+
+    fn sent_with_a_gif() -> CmailMessage {
+        serde_json::from_str(
+            r#"{"id":"m1","senderId":"u1","senderUsername":"me","content":"look","timestamp":5,
+                "gifUrl":"https://example.com/a.gif","style":"rainbow"}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_delete_patch_turns_the_held_message_into_a_tombstone() {
+        let updates = cmail_message_updates_from_rtdb_event(
+            SseEventKind::Patch,
+            "/m1",
+            &serde_json::json!({"content":"[DELETED]","deleted":true,"gifUrl":null}),
+        );
+        let [CmailMessageUpdate::Partial { id, patch }] = updates.as_slice() else {
+            panic!("expected one partial update, got {updates:?}");
+        };
+        assert_eq!(id, "m1");
+        let mut held = sent_with_a_gif();
+        patch.apply_to(&mut held);
+        assert_eq!(held.content, "[DELETED]");
+        assert!(held.extras.deleted);
+        assert_eq!(held.extras.gif_url, None, "the picture goes with it");
+        assert_eq!(held.extras.style, None);
+        assert_eq!(held.sender_username, "me", "the name stays");
+        assert_eq!(held.timestamp, 5, "and so does the time");
+    }
+
+    #[test]
+    fn a_leaf_write_of_the_deleted_flag_is_a_patch_too() {
+        let updates = cmail_message_updates_from_rtdb_event(
+            SseEventKind::Put,
+            "/m1/deleted",
+            &Value::Bool(true),
+        );
+        assert!(matches!(
+            updates.as_slice(),
+            [CmailMessageUpdate::Partial { id, patch }] if id == "m1" && patch.deleted == Some(true)
+        ));
+    }
+
+    #[test]
+    fn whole_messages_still_arrive_whole() {
+        let updates = cmail_message_updates_from_rtdb_event(
+            SseEventKind::Put,
+            "/",
+            &serde_json::json!({
+                "m1": {"senderId":"u1","senderUsername":"me","content":"hi","timestamp":1},
+                "m2": {"senderId":"u2","senderUsername":"you","content":"[DELETED]","timestamp":2,"deleted":true}
+            }),
+        );
+        assert_eq!(updates.len(), 2);
+        assert!(updates
+            .iter()
+            .all(|u| matches!(u, CmailMessageUpdate::Full(_))));
+        let deleted = updates
+            .iter()
+            .find_map(|u| match u {
+                CmailMessageUpdate::Full(m) if m.id == "m2" => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        assert!(deleted.extras.deleted);
+    }
+
+    #[test]
+    fn a_new_message_that_arrives_as_a_patch_is_a_whole_message() {
+        // § Reading in real time: "each new message is another `put`/`patch`".
+        // At the root a patch replaces each child it names outright, and at
+        // `/<id>` one that carries a sender and a time is a new message too.
+        let whole = serde_json::json!({"senderId":"u2","senderUsername":"alice","content":"new one","timestamp":3});
+        let root = cmail_message_updates_from_rtdb_event(
+            SseEventKind::Patch,
+            "/",
+            &serde_json::json!({"m3": whole.clone()}),
+        );
+        assert!(
+            matches!(root.as_slice(), [CmailMessageUpdate::Full(m)] if m.id == "m3" && m.content == "new one"),
+            "{root:?}"
+        );
+        let at_id = cmail_message_updates_from_rtdb_event(SseEventKind::Patch, "/m3", &whole);
+        assert!(
+            matches!(at_id.as_slice(), [CmailMessageUpdate::Full(m)] if m.id == "m3"),
+            "{at_id:?}"
+        );
+        // A fragment under the root is still a fragment.
+        let fragment = cmail_message_updates_from_rtdb_event(
+            SseEventKind::Patch,
+            "/",
+            &serde_json::json!({"m1": {"content":"[DELETED]","deleted":true}}),
+        );
+        assert!(matches!(
+            fragment.as_slice(),
+            [CmailMessageUpdate::Partial { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_patch_that_changes_nothing_we_model_is_dropped() {
+        for data in [serde_json::json!({"senderUsername":"renamed"}), Value::Null] {
+            assert!(
+                cmail_message_updates_from_rtdb_event(SseEventKind::Patch, "/m1", &data).is_empty(),
+                "{data}"
+            );
+        }
     }
 
     #[test]

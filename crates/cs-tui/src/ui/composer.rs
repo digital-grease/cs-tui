@@ -115,8 +115,8 @@ pub(super) fn length_limit_notice(content: &str) -> Option<String> {
 /// text-styled message is exempt, since there its line breaks all become spaces
 /// anyway (§ Send a Message, cIRC). C-Mail's § Send a Message says no such
 /// thing, so a styled C-Mail message is held to the rule like any other. `/art`
-/// is exempt as well, but that is the cIRC caller's check: the picture has a
-/// 25-line canvas of its own (§ Commands), and only cIRC has it.
+/// is exempt as well, but that is the caller's check: the picture has a
+/// 25-line canvas of its own (§ Commands), in both places since v0.9.8.
 pub(super) fn line_limit_notice(
     content: &str,
     surface: super::commands::Surface,

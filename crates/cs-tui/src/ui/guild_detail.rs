@@ -936,6 +936,14 @@ fn thread_item<'a>(t: &'a GuildThread, theme: &Theme) -> ListItem<'a> {
         if !snippet.is_empty() {
             lines.push(Line::from(Span::styled(snippet, theme.base())));
         }
+        // A thread can carry an event too (v0.9.8 § Create Guild Thread).
+        if let Some(event) = &e.event {
+            lines.push(super::event::list_line(
+                event,
+                time::OffsetDateTime::now_utc(),
+                theme,
+            ));
+        }
     }
     if !crate::config::get().compact {
         lines.push(Line::from(""));

@@ -15,7 +15,7 @@ use crate::endpoint::EndpointKey;
 use crate::error::{ApiError, Result};
 
 /// Three-valued field state for a PATCH body.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Patch<T> {
     /// Don't send this field at all.
     #[default]

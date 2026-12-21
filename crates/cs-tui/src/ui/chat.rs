@@ -602,6 +602,17 @@ pub fn message_urls(extras: &MessageExtras, content: &str) -> Vec<String> {
     for u in super::hyperlink::urls_in_text(content) {
         push(u);
     }
+    // The card a `/tarot` drew has a picture (v0.9.8 § Message fields), which
+    // `o` opens when the message offers nothing else.
+    if let Some(image) = extras
+        .tarot
+        .as_ref()
+        .and_then(|card| card.image.as_deref())
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+    {
+        push(image.to_string());
+    }
     out
 }
 
@@ -1321,6 +1332,20 @@ fn highlights(msg: ChatMessage<'_>) -> Vec<String> {
         "fortune",
         msg.extras.fortune_text.as_ref(),
     );
+    // A tarot draw (v0.9.8): `content` already reads "pulled The Fool: …", so
+    // what is worth a row is what it leaves out, the card's orientation and
+    // its keywords. A card with neither adds nothing, and gets no row.
+    if let Some(card) = msg.extras.tarot.as_ref() {
+        let mut detail = card.name.trim().to_string();
+        if card.reversed {
+            detail.push_str(", reversed");
+        }
+        if !card.keywords.is_empty() {
+            detail.push_str(" · ");
+            detail.push_str(&card.keywords.join(", "));
+        }
+        push(true, "tarot", Some(&detail));
+    }
     out
 }
 
@@ -1476,11 +1501,11 @@ fn author_of(username: &str) -> &str {
 }
 
 /// Style for the `* username action` form: italic, and accented when the action
-/// was a dice roll, an 8-ball or a fortune, which § Message fields flags
-/// precisely so a client can pick them out.
+/// was a dice roll, an 8-ball, a fortune or a tarot draw, which § Message
+/// fields flags precisely so a client can pick them out.
 fn action_style(extras: &MessageExtras, theme: &Theme) -> Style {
     let base = theme.base().add_modifier(Modifier::ITALIC);
-    if extras.is_dice || extras.is_eightball || extras.is_fortune {
+    if extras.is_dice || extras.is_eightball || extras.is_fortune || extras.is_tarot {
         base.fg(theme.accent)
     } else {
         base
@@ -2269,6 +2294,48 @@ mod tests {
         assert_eq!(
             rows(msg, 60),
             vec!["  * neo asks the 8-ball", "  8-ball: Ask again later"],
+        );
+    }
+
+    fn tarot(reversed: bool, keywords: &[&str]) -> MessageExtras {
+        MessageExtras {
+            is_action: true,
+            is_tarot: true,
+            tarot: Some(Box::new(cs_api::TarotCard {
+                name: "The Fool".into(),
+                reversed,
+                keywords: keywords.iter().map(|k| (*k).to_string()).collect(),
+                image: Some("https://example.com/fool.png".into()),
+                ..cs_api::TarotCard::default()
+            })),
+            ..MessageExtras::default()
+        }
+    }
+
+    #[test]
+    fn a_tarot_draw_surfaces_what_its_text_leaves_out() {
+        let e = tarot(true, &["beginnings", "innocence"]);
+        let msg = ChatMessage::new("neo", "pulled The Fool: leap", &e);
+        assert_eq!(
+            rows(msg, 80),
+            vec![
+                "  * neo pulled The Fool: leap",
+                "  tarot: The Fool, reversed · beginnings, innocence",
+            ],
+        );
+
+        // Upright and without keywords, the content already says everything.
+        let plain = tarot(false, &[]);
+        let msg = ChatMessage::new("neo", "pulled The Fool: leap", &plain);
+        assert_eq!(rows(msg, 80).len(), 1);
+    }
+
+    #[test]
+    fn o_opens_the_card_a_tarot_draw_pulled() {
+        let e = tarot(false, &[]);
+        assert_eq!(
+            open_action(&e, "pulled The Fool: leap"),
+            OpenAction::Open("https://example.com/fool.png".into())
         );
     }
 

@@ -1,6 +1,6 @@
 //! Endpoint keys for rate-limiter accounting. One variant per documented endpoint.
 //!
-//! Rate-limit values come from the v0.9.0 spec (§ Rate Limits, plus each
+//! Rate-limit values come from the v0.9.8 spec (§ Rate Limits, plus each
 //! endpoint's own section). Where the consolidated table and the per-endpoint
 //! section disagree, the lower (more restrictive) value is used so the client
 //! cannot self-trigger 429s.
@@ -130,6 +130,10 @@ pub enum EndpointKey {
     CmailTyping,
     /// `GET /v1/cmail/:conversationId/typing` (v0.8.4): the polling read.
     CmailTypingRead,
+    /// `DELETE /v1/cmail/:conversationId/messages/:messageId` (v0.9.8 § Delete
+    /// a Message). Its own budget, not the cIRC delete's, though the numbers
+    /// match: the two are separate endpoints with separate rows.
+    CmailDeleteMessage,
 
     // cIRC (v0.7)
     CircList,
@@ -146,6 +150,19 @@ pub enum EndpointKey {
 
     // Search (v0.7)
     Search,
+
+    // Events (v0.9.8 § Events)
+    /// `GET /v1/posts/:id/attend` (§ Attendance Status).
+    EventsAttendance,
+    /// `POST` and `DELETE /v1/posts/:id/attend` (§ Attend, § Stop Attending).
+    /// One budget for both halves: each section states "10/min, 100/day" and
+    /// neither says whether it is shared, so the cautious reading is the one
+    /// that cannot let the client spend 20 a minute into a server that counts
+    /// them together. A reader toggling attendance ten times a minute is not
+    /// a case worth the risk.
+    EventsAttend,
+    /// `GET /v1/posts/:id/attendees` (§ List Attendees).
+    EventsAttendees,
 
     // Programs (v0.8.10 § Programs)
     /// `GET /v1/programs` — the gallery, and its `?mine=1`, `?runtime=` and
@@ -171,9 +188,10 @@ impl EndpointKey {
         use EndpointKey::{
             AuthCheckUsername, AuthLogin, AuthRefresh, AuthResendVerification, BookmarksCreate,
             BookmarksDelete, BookmarksList, CircDeleteMessage, CircList, CircMarkRead,
-            CircPresence, CircRead, CircSend, CircUsers, CmailList, CmailMarkRead, CmailRead,
-            CmailSend, CmailStart, CmailTyping, CmailTypingRead, EntriesCreate, EntriesDelete,
-            EntriesEdit, EntriesGet, EntriesList, Flag, FollowsCreate, FollowsDelete, FollowsList,
+            CircPresence, CircRead, CircSend, CircUsers, CmailDeleteMessage, CmailList,
+            CmailMarkRead, CmailRead, CmailSend, CmailStart, CmailTyping, CmailTypingRead,
+            EntriesCreate, EntriesDelete, EntriesEdit, EntriesGet, EntriesList, EventsAttend,
+            EventsAttendance, EventsAttendees, Flag, FollowsCreate, FollowsDelete, FollowsList,
             GuildsGet, GuildsJoin, GuildsLeave, GuildsList, GuildsMembersList, GuildsPromote,
             GuildsThreadsCreate, GuildsThreadsList, NotesCreate, NotesDelete, NotesGet,
             NotesGetRevision, NotesList, NotesListRevisions, NotesUpdate, NotificationsList,
@@ -264,8 +282,16 @@ impl EndpointKey {
             // `scoped_rate_limit` for the per-room half. Heartbeat (POST) and
             // leave (DELETE) share the budget.
             CircPresence => RateLimit::per_minute(90),
-            // Delete a cIRC message (§ Delete Your Message).
-            CircDeleteMessage => RateLimit::with_day(5, 30),
+            // Delete a cIRC message (§ Delete Your Message), and its C-Mail
+            // counterpart (v0.9.8 § Delete a Message), which states the same
+            // 5/min, 30/day against its own endpoint.
+            CircDeleteMessage | CmailDeleteMessage => RateLimit::with_day(5, 30),
+
+            // Events (v0.9.8 § Events). The two reads state 30/min in their own
+            // sections; § Read Actions has no rows for them yet. Attending and
+            // stopping each state 10/min, 100/day.
+            EventsAttendance | EventsAttendees => RateLimit::per_minute(30),
+            EventsAttend => RateLimit::with_day(10, 100),
 
             // Edits (v0.8.4 § Edit Entry / § Edit Reply): 5/min, 30/day.
             EntriesEdit | RepliesEdit => RateLimit::with_day(5, 30),
@@ -523,6 +549,28 @@ mod tests {
             assert_eq!(rl.per_hour, Some(150), "{key:?}");
             assert_eq!(rl.per_day, Some(1000), "{key:?}");
         }
+    }
+
+    #[test]
+    fn the_v098_event_and_cmail_delete_routes_carry_their_documented_caps() {
+        // § Attendance Status and § List Attendees: 30/min each.
+        for key in [EndpointKey::EventsAttendance, EndpointKey::EventsAttendees] {
+            let rl = key.rate_limit();
+            assert_eq!(rl.per_minute, Some(30), "{key:?}");
+            assert_eq!(rl.per_day, None, "{key:?}");
+        }
+        // § Attend and § Stop Attending: 10/min, 100/day, one budget for both.
+        let rl = EndpointKey::EventsAttend.rate_limit();
+        assert_eq!(rl.per_minute, Some(10));
+        assert_eq!(rl.per_day, Some(100));
+        // § Delete a Message (C-Mail): 5/min, 30/day, a budget of its own.
+        let rl = EndpointKey::CmailDeleteMessage.rate_limit();
+        assert_eq!(rl.per_minute, Some(5));
+        assert_eq!(rl.per_day, Some(30));
+        assert_ne!(
+            EndpointKey::CmailDeleteMessage,
+            EndpointKey::CircDeleteMessage
+        );
     }
 
     #[test]

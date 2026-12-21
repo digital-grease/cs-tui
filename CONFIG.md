@@ -27,7 +27,7 @@ not valid TOML at all falls back to the defaults, and cs-tui says that too.
 | Option | Default | Notes |
 |---|---|---|
 | `time_format` | `relative` | `relative` ("2h ago") or `absolute` ("2026-05-31 14:30"). |
-| `timezone` | `utc` | For absolute timestamps: `utc`, or a fixed offset like `-05:00`, `+02:00`, `+0530`. Setting it also lets a bare `/localtime` in cIRC fill in your time. |
+| `timezone` | `utc` | For absolute timestamps: `utc`, or a fixed offset like `-05:00`, `+02:00`, `+0530`. Setting it also lets a bare `/localtime` in cIRC fill in your time, lets an event's time be typed without an offset, and shows events in your own time as well as the author's. |
 
 ## Behavior
 
@@ -35,7 +35,7 @@ not valid TOML at all falls back to the defaults, and cs-tui says that too.
 |---|---|---|
 | `start_section` | `feed` | Section opened on launch: `feed`, `notifications`, `c-mail`, `circ`, `bookmarks`, `topics`, `profile`, `journal`, `guilds`, `programs`, `settings`. |
 | `nsfw` | `false` | Show NSFW posts by default (otherwise hidden until toggled). |
-| `confirm_deletes` | `true` | Require the two-step `d` then `y` confirmation before deleting a post or note. |
+| `confirm_deletes` | `true` | Require the two-step `d` then `y` confirmation before deleting a post, a note or a chat message. |
 | `feed_autorefresh` | `true` | Auto-refresh the feed in the background: new entries are prepended at the top without moving your scroll position (only while the feed is on screen). |
 | `feed_refresh_secs` | `30` | Seconds between background feed polls. Minimum 10; lower values use more of the read rate limit. |
 | `notifications_refresh_secs` | `20` | Seconds between background polls of the unread-notification count (the header badge). Minimum 5; lower values surface new notifications sooner but use more of the read rate limit. |
@@ -43,6 +43,7 @@ not valid TOML at all falls back to the defaults, and cs-tui says that too.
 | `cmail_bell` | `false` | Ring the terminal bell when new C-Mail arrives while you are on another screen. |
 | `audio_volume` | `50` | Starting jukebox volume for a fresh session (0 to 130; above 100 is soft amplification). Adjust live with `[` / `]`. |
 | `shuffle` | `false` | Start each session with shuffle mode armed (playback still begins by hand). See [Jukebox](KEYS.md#jukebox). |
+| `shuffle_genre` | unset | Keep shuffle to one jukebox genre, e.g. `"ambient"` or `"hip hop"`. Case doesn't matter and spaces count as hyphens, as on the website. Unset shuffles every genre. |
 | `editor` | _(unset, uses the built-in editor)_ | Set to an external editor command (e.g. `nvim`) to compose in it instead of the built-in editor. GUI editors must block until the file is closed, so use a wait flag: `code --wait`, `subl -w`, `gnome-text-editor --standalone`. Leave unset to use the built-in editor. `$VISUAL`/`$EDITOR` are no longer consulted (an environment editor that forks or is missing was silently aborting composes). |
 | `browser` | _(unset, uses the OS default handler)_ | Command used to open a link, instead of `xdg-open` / `open` / `cmd /C start`. Split on spaces and run directly, with no shell, so quotes and globs are not interpreted. `%s` in an argument is replaced by the URL; without one it is appended (`firefox --new-tab`, `qutebrowser %s --target tab`). Only http and https links are ever opened, whatever this is set to. |
 | `preview_length` | `200` | Characters of post content shown in list previews (clamped 20 to 2000). |

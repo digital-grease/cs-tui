@@ -9,12 +9,12 @@ use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use cs_api::rtdb::{RtdbClient, SseEvent, SseEventKind};
 use cs_api::{
     circ_message_updates_from_rtdb_event, circ_messages_path, circ_presence_path,
-    circ_presence_updates_from_rtdb_event, cmail_presence_updates_from_rtdb_event,
-    messages_from_rtdb_event, ApiError, Bookmark, CircMessage, CircMessageUpdate,
+    circ_presence_updates_from_rtdb_event, cmail_message_updates_from_rtdb_event,
+    cmail_presence_updates_from_rtdb_event, ApiError, Bookmark, CircMessage, CircMessageUpdate,
     CircPresenceResponse, CircPresenceUpdate, CircRoom, CircRoomUser, Client, CmailConversation,
-    CmailMessage, CmailPresenceUpdate, CmailTypingResponse, CmailTypingStatus, EndpointKey, Entry,
-    EntryEdit, ErrorCode, FlagResponse, Follow, FollowsDirection, Guild, GuildMembership,
-    GuildThread, JoinedGuild, Note, NoteRevision, Notification, NotificationType,
+    CmailMessage, CmailMessageUpdate, CmailPresenceUpdate, CmailTypingResponse, CmailTypingStatus,
+    EndpointKey, Entry, EntryEdit, ErrorCode, FlagResponse, Follow, FollowsDirection, Guild,
+    GuildMembership, GuildThread, JoinedGuild, Note, NoteRevision, Notification, NotificationType,
     NotificationsFilter, PokeResponse, ProfileUpdate, PromotedGuild, Reply, Settings,
     SettingsUpdate, Topic, UnreadCount, User, UserGuild,
 };
@@ -216,6 +216,11 @@ pub enum ApiSignal {
     RateLimited { retry_after_secs: u64 },
     /// A 401 outlived the client's refresh-once, so the session is dead.
     SessionExpired,
+    /// The server refused the account itself: banned, deleted, or scheduled
+    /// for deletion (v0.9.8 § Login, § Refresh Token: "Every authenticated
+    /// endpoint returns them too"). The session is as dead as on
+    /// `SessionExpired`, but the reason is the one thing the user can act on.
+    AccountRefused(cs_api::AccountStatus),
     /// The account's email address is not verified, so the server is refusing
     /// every authenticated call with `403 EMAIL_NOT_VERIFIED` (v0.8.4
     /// § Access). The session itself is fine, so this must not log anyone out:
@@ -267,7 +272,9 @@ pub enum BgEvent {
     CmailLive {
         conversation_id: String,
         epoch: u64,
-        messages: Vec<CmailMessage>,
+        /// Whole messages, and since v0.9.8 the patches a delete can arrive
+        /// as. The REST poll only ever sends whole ones.
+        updates: Vec<CmailMessageUpdate>,
     },
     /// Typing-indicator changes decoded from the conversation's
     /// `dm_presence/<conversationId>` node (§ Reading in real time). Shares the
@@ -363,6 +370,16 @@ pub enum BgEvent {
         message_id: String,
         result: Result<(), String>,
     },
+    /// Result of deleting one of the reader's own C-Mail messages (v0.9.8
+    /// § Delete a Message). `Err` carries the line to show.
+    CmailMessageDeleted {
+        conversation_id: String,
+        message_id: String,
+        result: Result<(), String>,
+        /// The server said it was already deleted (`409`), so the tombstone
+        /// is right whatever this client thought.
+        already_deleted: bool,
+    },
     /// Result of a `/mute` or `/unmute` command (§ Commands, "Muting"), which
     /// posts nothing and answers with a reply line.
     CircMuted {
@@ -444,8 +461,8 @@ pub enum BgEvent {
         duration_secs: f64,
     },
     /// Tracks collected by the background shuffle refill (a bounded walk of the
-    /// global feed, filtered client-side for audio attachments), plus the feed
-    /// cursor where the next walk should resume. `Err` only when a whole walk
+    /// jukebox, `GET /v1/posts?audio=1`), plus the cursor where the next walk
+    /// should resume. `Err` only when a whole walk
     /// produced nothing (a partial walk that found tracks reports `Ok`).
     /// `epoch` guards against a walk superseded by logout or shuffle-off.
     ShuffleTracks {
@@ -498,6 +515,21 @@ pub enum BgEvent {
     WatchToggled {
         post_id: String,
         result: Result<bool, String>,
+    },
+    /// The reader's attendance at a post's event (v0.9.8 § Attendance
+    /// Status), from the fetch on open (`toggled == false`) or from an attend
+    /// or stop-attending call (`toggled == true`), which answer the same way.
+    Attendance {
+        post_id: String,
+        toggled: bool,
+        result: Result<cs_api::Attendance, String>,
+    },
+    /// A page of an event's attendees (v0.9.8 § List Attendees). `more` is
+    /// false for the first page.
+    Attendees {
+        post_id: String,
+        more: bool,
+        result: Result<(Vec<cs_api::Attendee>, Option<String>), String>,
     },
     /// The unread-notification total from `GET /v1/notifications/unread-count`
     /// (v0.8.6 § Unread Count). The whole struct travels, not just the number:
@@ -822,6 +854,11 @@ enum Action {
         room_id: String,
         message_id: String,
     },
+    /// Delete one of the reader's own C-Mail messages (v0.9.8).
+    CmailDeleteMessage {
+        conversation_id: String,
+        message_id: String,
+    },
     /// Report someone else's message (§ Flag a Message). A `None` reason is a
     /// legitimate report, not a cancel.
     CircFlagMessage {
@@ -903,6 +940,12 @@ enum Action {
         post_id: String,
         cursor: Option<String>,
     },
+    /// Open a post named by its author and slug (an event notification's deep
+    /// link, v0.9.8).
+    OpenPostDetailBySlug {
+        username: String,
+        slug: String,
+    },
     OpenPostDetailById {
         post_id: String,
         highlight_reply_id: Option<String>,
@@ -959,6 +1002,16 @@ enum Action {
     SetThreadWatch {
         post_id: String,
         watch: bool,
+    },
+    /// Attend (`attend == true`) or stop attending a post's event (v0.9.8).
+    SetAttending {
+        post_id: String,
+        attend: bool,
+    },
+    /// Load a page of a post's attendees (v0.9.8).
+    LoadAttendees {
+        post_id: String,
+        cursor: Option<String>,
     },
     StartComposeReply {
         post_id: String,
@@ -1397,7 +1450,11 @@ impl App {
             next_play_token: 0,
             player_volume: crate::config::get().audio_volume,
             shuffle: false,
-            shuffle_pool: ShufflePool::new(),
+            shuffle_pool: {
+                let mut pool = ShufflePool::new();
+                pool.set_genre(crate::config::get().shuffle_genre.clone());
+                pool
+            },
             shuffle_suspect_ends: 0,
             shuffle_epoch: Arc::new(AtomicU64::new(0)),
             play_history: Vec::new(),
@@ -1825,7 +1882,12 @@ impl App {
                 super::player::render_bar(frame, layout[2], handle, self.shuffle, &self.theme);
             } else if playing {
                 // Shuffle armed with nothing loaded yet (refill in flight).
-                super::player::render_search_bar(frame, layout[2], &self.theme);
+                super::player::render_search_bar(
+                    frame,
+                    layout[2],
+                    &self.theme,
+                    self.shuffle_pool.genre(),
+                );
             }
         }
 
@@ -2037,6 +2099,9 @@ impl App {
                     post_id,
                     highlight_reply_id,
                 },
+                NotificationsIntent::OpenPostBySlug { username, slug } => {
+                    Action::OpenPostDetailBySlug { username, slug }
+                }
                 NotificationsIntent::OpenCmail { username, user_id } => {
                     Action::OpenCmailWith { username, user_id }
                 }
@@ -2092,6 +2157,13 @@ impl App {
                 }
                 CmailIntent::OpenUrl(url) => Action::OpenUrl { url },
                 CmailIntent::PlayJukebox(track) => Action::PlayPressed { track: Some(track) },
+                CmailIntent::DeleteMessage {
+                    conversation_id,
+                    message_id,
+                } => Action::CmailDeleteMessage {
+                    conversation_id,
+                    message_id,
+                },
                 CmailIntent::StartNew | CmailIntent::CancelInput | CmailIntent::None => {
                     Action::None
                 }
@@ -2246,6 +2318,12 @@ impl App {
                     post_id: s.entry.post_id.clone(),
                 },
                 PostDetailIntent::BookmarkReply { reply_id } => Action::BookmarkReply { reply_id },
+                PostDetailIntent::SetAttending { post_id, attend } => {
+                    Action::SetAttending { post_id, attend }
+                }
+                PostDetailIntent::LoadAttendees { post_id, cursor } => {
+                    Action::LoadAttendees { post_id, cursor }
+                }
                 PostDetailIntent::ToggleWatch => Action::SetThreadWatch {
                     post_id: s.entry.post_id.clone(),
                     // Unknown state defaults to "start watching".
@@ -3085,10 +3163,23 @@ impl App {
                 room_id,
                 message_id,
             } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::CircDeleteMessage, "deleting")
+                {
                     return;
                 }
                 self.spawn_circ_delete_message(room_id, message_id);
+            }
+            Action::CmailDeleteMessage {
+                conversation_id,
+                message_id,
+            } => {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::CmailDeleteMessage, "deleting")
+                {
+                    return;
+                }
+                self.spawn_cmail_delete_message(conversation_id, message_id);
             }
             Action::CircFlagMessage {
                 room_id,
@@ -3222,6 +3313,11 @@ impl App {
             Action::PostDetailFetchImages => self.ensure_detail_images_fetched(),
             Action::PostDetailRefreshReplies { post_id } => {
                 self.spawn_detail_replies_initial(&post_id);
+                // `r` refreshes the whole thread, the event's head count too.
+                if matches!(&self.screen, Screen::PostDetail(s) if s.entry.post_id == post_id && s.entry.event.is_some())
+                {
+                    self.spawn_attendance(&post_id);
+                }
             }
             Action::PostDetailMoreReplies { post_id, cursor } => {
                 self.spawn_detail_replies_more(&post_id, cursor);
@@ -3259,6 +3355,9 @@ impl App {
                 }
                 // Slow path: fetch entry first.
                 self.spawn_open_post_detail_by_id(post_id, highlight_reply_id);
+            }
+            Action::OpenPostDetailBySlug { username, slug } => {
+                self.spawn_open_post_detail_by_slug(username, slug);
             }
             Action::PopScreen => self.pop_screen(),
             Action::ProfileSelectTab {
@@ -3428,6 +3527,21 @@ impl App {
                     return;
                 }
                 self.spawn_bookmark_reply(reply_id);
+            }
+            Action::SetAttending { post_id, attend } => {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::EventsAttend, "attending")
+                {
+                    // The screen armed its in-flight guard when it asked.
+                    if let Screen::PostDetail(s) = &mut self.screen {
+                        s.attend_pending = false;
+                    }
+                    return;
+                }
+                self.spawn_set_attending(post_id, attend);
+            }
+            Action::LoadAttendees { post_id, cursor } => {
+                self.spawn_attendees(post_id, cursor);
             }
             Action::SetThreadWatch { post_id, watch } => {
                 if self.block_write_if_offline() {
@@ -3731,13 +3845,13 @@ impl App {
             BgEvent::CmailLive {
                 conversation_id,
                 epoch,
-                messages,
+                updates,
             } => {
                 // Drop events from a superseded stream (the user has since opened a
                 // different conversation or left C-Mail).
                 if epoch == self.cmail_stream_epoch.load(Ordering::SeqCst) {
                     if let Screen::Cmail(s) = &mut self.screen {
-                        s.apply_live(&conversation_id, messages);
+                        s.apply_live_updates(&conversation_id, updates);
                     }
                 }
             }
@@ -3910,6 +4024,22 @@ impl App {
                 }
                 Err(msg) => self.warn_toast_unless_signalled(&first_line(&msg)),
             },
+            BgEvent::CmailMessageDeleted {
+                conversation_id,
+                message_id,
+                result,
+                already_deleted,
+            } => {
+                if result.is_ok() || already_deleted {
+                    if let Screen::Cmail(s) = &mut self.screen {
+                        s.mark_deleted(&conversation_id, &message_id);
+                    }
+                }
+                match result {
+                    Ok(()) => self.toast = Some(Toast::confirmation("message deleted")),
+                    Err(msg) => self.warn_toast_unless_signalled(&first_line(&msg)),
+                }
+            }
             BgEvent::CircMuted { room_id, result } => match result {
                 Ok(reply) => {
                     self.toast = Some(Toast::confirmation(first_line(&reply)));
@@ -4163,6 +4293,55 @@ impl App {
                             s.set_watching(watching);
                         }
                     }
+                }
+            }
+            BgEvent::Attendance {
+                post_id,
+                toggled,
+                result,
+            } => {
+                // The reader may have opened something on top (a reply, a
+                // profile) while the call was out; the answer still belongs to
+                // the post, or its key stays locked waiting for it.
+                let Some(s) = self.post_detail_mut(&post_id) else {
+                    return;
+                };
+                match result {
+                    Ok(status) => {
+                        let going = status.attending;
+                        if s.apply_attendance(Ok(status)) {
+                            self.spawn_attendees(post_id, None);
+                        }
+                        if toggled {
+                            self.toast = Some(Toast::confirmation(if going {
+                                "you're going"
+                            } else {
+                                "no longer going"
+                            }));
+                        }
+                    }
+                    // A passive fetch that failed says nothing worth a toast;
+                    // the block shows why, and `r` retries.
+                    Err(msg) if !toggled => {
+                        s.apply_attendance(Err(first_line(&msg)));
+                    }
+                    Err(msg) => {
+                        s.attend_pending = false;
+                        self.warn_toast_unless_signalled(&msg);
+                        // Whatever went wrong, show the server's view again
+                        // rather than the reader's guess (a 409 means the event
+                        // closed while the screen was open).
+                        self.spawn_attendance(&post_id);
+                    }
+                }
+            }
+            BgEvent::Attendees {
+                post_id,
+                more,
+                result,
+            } => {
+                if let Some(s) = self.post_detail_mut(&post_id) {
+                    s.apply_attendees(result.map_err(|m| first_line(&m)), more);
                 }
             }
             BgEvent::WatchToggled { post_id, result } => match result {
@@ -4614,10 +4793,16 @@ impl App {
                     // The PATCH answers with an id, not the entry, so fold the
                     // patch in for an instant read and re-read for the truth
                     // (the same shape as the profile update path).
+                    let mut refetch = false;
                     if let Screen::PostDetail(s) = &mut self.screen {
                         if s.entry.post_id == post_id {
-                            s.apply_entry_edit(&edit);
+                            refetch = s.apply_entry_edit(&edit);
                         }
+                    }
+                    // A changed event can reopen attendance (a start moved
+                    // into the future), so the count and `open` are re-read.
+                    if refetch {
+                        self.spawn_attendance(&post_id);
                     }
                     // An edit can lift a content warning or change the image,
                     // and either way the picture now on show may never have
@@ -4980,6 +5165,17 @@ impl App {
     }
 
     // Navigation helpers ------------------------------------------------------
+
+    /// The post-detail screen for `post_id`, whether it is on top or under
+    /// other screens on the back stack.
+    fn post_detail_mut(&mut self, post_id: &str) -> Option<&mut PostDetailScreen> {
+        std::iter::once(&mut self.screen)
+            .chain(self.back_stack.iter_mut().rev())
+            .find_map(|screen| match screen {
+                Screen::PostDetail(s) if s.entry.post_id == post_id => Some(s),
+                _ => None,
+            })
+    }
 
     fn push_screen(&mut self, new: Screen) {
         let prev = std::mem::replace(&mut self.screen, new);
@@ -5385,8 +5581,9 @@ impl App {
     /// it the reader keeps looking at the text they just replaced.
     fn apply_refreshed_entry(&mut self, post_id: &str, fresh: Entry) {
         self.shuffle_pool.harvest(std::slice::from_ref(&fresh));
+        let mut refetch = false;
         match &mut self.screen {
-            Screen::PostDetail(s) if s.entry.post_id == post_id => s.entry = fresh,
+            Screen::PostDetail(s) if s.entry.post_id == post_id => refetch = s.replace_entry(fresh),
             Screen::Feed(s) => {
                 s.apply_edited_entry(&fresh);
             }
@@ -5401,6 +5598,10 @@ impl App {
         // The fresh copy may show an image the old one did not, a lifted
         // content warning included. A no-op off post detail.
         self.ensure_detail_images_fetched();
+        // Or an event it did not have, whose attendance is not yet known.
+        if refetch {
+            self.spawn_attendance(post_id);
+        }
     }
 
     /// Open the edit flow for an already-published entry (§ Edit Entry): the
@@ -5521,6 +5722,14 @@ impl App {
                         Some("Session expired — please sign in again.".to_string());
                 }
             }
+            ApiSignal::AccountRefused(status) => {
+                self.offline = false;
+                // Same guard as above. The reason replaces any generic one a
+                // racing 401 queued, since it is the more useful of the two.
+                if !self.screen.is_login() {
+                    self.pending_logout = Some(sentence(status.user_message()));
+                }
+            }
         }
     }
 
@@ -5588,6 +5797,23 @@ impl App {
         } else {
             false
         }
+    }
+
+    /// Refuse a one-key write the client-side limiter would hold, saying when
+    /// it can go, rather than letting `acquire` wait silently (up to a day on a
+    /// daily budget) while the reader presses the key again and queues more.
+    /// Answers whether it refused.
+    fn refuse_if_rate_limited(&mut self, key: EndpointKey, verb: &str) -> bool {
+        let secs = self.client.time_until_writable(key).as_secs();
+        if secs == 0 {
+            return false;
+        }
+        self.toast = Some(if secs <= 90 {
+            Toast::countdown(format!("rate limited — {verb} in"), secs)
+        } else {
+            Toast::warning(format!("rate limit reached — try {verb} again later"))
+        });
+        true
     }
 
     /// When a compose submit would block on the client-side write limiter, show
@@ -5851,7 +6077,12 @@ impl App {
                 .login(&email, &password)
                 .await
                 .map(|_| email)
-                .map_err(|e| note_api_err(&tx, e));
+                .map_err(|e| match e.account_status() {
+                    // On login a pending deletion means signing in failed to
+                    // cancel it, which is not what it means anywhere else.
+                    Some(status) => status.login_message().to_string(),
+                    None => note_api_err(&tx, e),
+                });
             let _ = tx.send(BgEvent::LoginResult(result));
         });
     }
@@ -6246,6 +6477,40 @@ impl App {
                 room_id,
                 message_id,
                 result,
+            });
+        });
+    }
+
+    /// Delete one of the reader's own C-Mail messages (v0.9.8 § Delete a
+    /// Message), whose `403`/`404`/`409` read the same as cIRC's.
+    fn spawn_cmail_delete_message(&self, conversation_id: String, message_id: String) {
+        let client = self.client.clone();
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let mut already_deleted = false;
+            let result = match client
+                .delete_cmail_message(&conversation_id, &message_id)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    already_deleted = matches!(
+                        e,
+                        ApiError::Api {
+                            code: ErrorCode::Conflict,
+                            ..
+                        }
+                    );
+                    let specific = circ_delete_message_error(&e);
+                    let fallback = note_api_err(&tx, e);
+                    Err(specific.unwrap_or(fallback))
+                }
+            };
+            let _ = tx.send(BgEvent::CmailMessageDeleted {
+                conversation_id,
+                message_id,
+                result,
+                already_deleted,
             });
         });
     }
@@ -6778,6 +7043,63 @@ impl App {
         });
     }
 
+    /// Fetch the reader's attendance at a post's event (v0.9.8 § Attendance
+    /// Status). Runs when an event post is opened or refreshed.
+    fn spawn_attendance(&self, post_id: &str) {
+        let client = self.client.clone();
+        let tx = self.bg_tx.clone();
+        let post_id = post_id.to_string();
+        tokio::spawn(async move {
+            let result = client
+                .attendance(&post_id)
+                .await
+                .map_err(|e| note_api_err(&tx, e));
+            let _ = tx.send(BgEvent::Attendance {
+                post_id,
+                toggled: false,
+                result,
+            });
+        });
+    }
+
+    /// Attend or stop attending (v0.9.8 § Attend, § Stop Attending). Both
+    /// answer with the new status, so the result is an `Attendance` event.
+    fn spawn_set_attending(&self, post_id: String, attend: bool) {
+        let client = self.client.clone();
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let result = if attend {
+                client.attend(&post_id).await
+            } else {
+                client.unattend(&post_id).await
+            }
+            .map_err(|e| attend_error(&e).unwrap_or_else(|| note_api_err(&tx, e)));
+            let _ = tx.send(BgEvent::Attendance {
+                post_id,
+                toggled: true,
+                result,
+            });
+        });
+    }
+
+    /// Load a page of a post's attendees (v0.9.8 § List Attendees).
+    fn spawn_attendees(&self, post_id: String, cursor: Option<String>) {
+        let client = self.client.clone();
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let more = cursor.is_some();
+            let result = client
+                .list_attendees(&post_id, cursor.as_deref(), Some(50))
+                .await
+                .map_err(|e| note_api_err(&tx, e));
+            let _ = tx.send(BgEvent::Attendees {
+                post_id,
+                more,
+                result,
+            });
+        });
+    }
+
     /// Watch or unwatch a thread, reporting the authoritative new state via
     /// `WatchToggled`.
     fn spawn_set_thread_watch(&self, post_id: String, watch: bool) {
@@ -7094,16 +7416,38 @@ impl App {
         });
     }
 
+    /// [`Self::spawn_open_post_detail_by_id`] for a post known only by its
+    /// author and slug (§ Get User's Entry by Slug).
+    fn spawn_open_post_detail_by_slug(&self, username: String, slug: String) {
+        let client = self.client.clone();
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .get_entry_by_slug(&username, &slug)
+                .await
+                .map_err(|e| note_api_err(&tx, e));
+            let _ = tx.send(BgEvent::OpenPostDetail {
+                result,
+                highlight_reply_id: None,
+            });
+        });
+    }
+
     /// Push a post-detail screen for `entry`, load its replies, and (when the
     /// terminal supports graphics) start fetching the post's inline image.
     fn enter_post_detail(&mut self, entry: Entry, highlight_reply_id: Option<String>) {
         let id = entry.post_id.clone();
+        let has_event = entry.event.is_some();
         let mut screen = PostDetailScreen::new(entry);
         screen.highlight_reply_id = highlight_reply_id;
         self.push_screen(Screen::PostDetail(screen));
         self.spawn_detail_replies_initial(&id);
         // Resolve the watch indicator (subscribed to thread_reply notifications?).
         self.spawn_watch_status(&id);
+        // An event post also shows who is going and whether the reader is.
+        if has_event {
+            self.spawn_attendance(&id);
+        }
         // Kick off the fetch for the post's own image now; the replies' images
         // follow once `DetailRepliesInitial` lands. Both are decoded and drawn
         // inline by the render pass as they scroll into view.
@@ -7318,7 +7662,10 @@ impl App {
         // came up dry.
         self.shuffle_pool.retry_refills();
         if self.now_playing.is_some() {
-            self.toast = Some(Toast::confirmation("shuffle on"));
+            self.toast = Some(Toast::confirmation(match self.shuffle_pool.genre() {
+                Some(genre) => format!("shuffle on · {genre} only"),
+                None => "shuffle on".to_string(),
+            }));
             if self.shuffle_pool.needs_refill() {
                 self.spawn_shuffle_refill();
             }
@@ -7351,11 +7698,15 @@ impl App {
             }
             None if self.shuffle_pool.fetch_inflight => {
                 self.shuffle_pool.pending_play = true;
-                self.toast = Some(Toast::confirmation("shuffle on · finding a jukebox post…"));
+                self.toast = Some(Toast::confirmation(shuffle_hunting(
+                    self.shuffle_pool.genre(),
+                )));
             }
             None if self.shuffle_pool.needs_refill() => {
                 self.shuffle_pool.pending_play = true;
-                self.toast = Some(Toast::confirmation("shuffle on · finding a jukebox post…"));
+                self.toast = Some(Toast::confirmation(shuffle_hunting(
+                    self.shuffle_pool.genre(),
+                )));
                 self.spawn_shuffle_refill();
             }
             None => {
@@ -7363,17 +7714,24 @@ impl App {
                 // jukebox posts to offer. Turn the mode back off rather than
                 // leaving it armed and silent.
                 self.shuffle = false;
+                let genre = self
+                    .shuffle_pool
+                    .genre()
+                    .map(|g| format!(" {g}"))
+                    .unwrap_or_default();
                 self.toast = Some(Toast::warning(if youtube {
-                    "shuffle off: no jukebox posts found"
+                    format!("shuffle off: no{genre} jukebox posts found")
                 } else {
-                    "shuffle off: no tracks found that play without yt-dlp"
+                    format!("shuffle off: no{genre} tracks found that play without yt-dlp")
                 }));
             }
         }
     }
 
-    /// Walk a few pages of the global feed in the background, collecting posts
-    /// with audio attachments for the shuffle pool. Bounded (at most
+    /// Walk a few pages of the jukebox in the background (`GET /v1/posts?audio=1`,
+    /// v0.9.8 § List Entries), collecting tracks for the shuffle pool. Before
+    /// v0.9.8 this walked the whole feed and kept the few posts that had a
+    /// track; now every entry on a page has one. Bounded (at most
     /// [`super::shuffle::REFILL_MAX_PAGES`] pages per walk, early-out at
     /// [`super::shuffle::REFILL_TARGET`] finds) and paced, on top of the
     /// client's own per-endpoint rate limiting — shuffle must stay a music
@@ -7394,6 +7752,11 @@ impl App {
         // Without yt-dlp, a walk counts only tracks that can play, or it would
         // stop at its target on YouTube links shuffle will never pick.
         let youtube = self.shuffle_pool.youtube_playable();
+        // The genre filter runs server-side (v0.9.8 § List Entries) and again
+        // here, so the pool's rule and the walk's cannot disagree.
+        let genre = self.shuffle_pool.genre().map(str::to_string);
+        let mut filter = ShufflePool::new();
+        filter.set_genre(genre.clone());
         tokio::spawn(async move {
             let mut found: Vec<super::audio::JukeboxTrack> = Vec::new();
             for page in 0..super::shuffle::REFILL_MAX_PAGES {
@@ -7403,11 +7766,15 @@ impl App {
                 if epoch_ref.load(Ordering::SeqCst) != epoch {
                     return;
                 }
-                match client.list_entries(cursor.as_deref(), Some(50)).await {
+                match client
+                    .list_jukebox(cursor.as_deref(), Some(50), genre.as_deref())
+                    .await
+                {
                     Ok((entries, next)) => {
                         found.extend(
                             entries
                                 .iter()
+                                .filter(|e| filter.admits(e))
                                 // Never a track behind a content warning.
                                 .filter_map(|e| {
                                     super::audio::jukebox_track(super::cw::listed_attachments(e))
@@ -7798,53 +8165,36 @@ impl App {
     }
 
     fn spawn_compose_submit(&self) {
-        let (
-            kind,
-            content,
-            title,
-            slug,
-            topics,
-            attachments,
-            is_public,
-            is_nsfw,
-            content_warning,
-            entry_edit,
-        ) = match &self.screen {
-            Screen::Compose(s) => (
-                s.kind.clone(),
-                s.content.clone(),
-                s.title_to_send(),
-                s.slug_to_send(),
-                s.parse_topics(),
-                // Already validated by `try_submit`, which refuses to submit
-                // a track it could not parse.
-                s.attachments_to_send(),
-                s.is_public,
-                s.is_nsfw,
-                s.content_warning_to_send(),
-                // The only correct source for an entry edit: it diffs against
-                // the snapshot the kind carries, so untouched fields are
-                // omitted and the server leaves them alone (§ Edit Entry).
-                s.entry_edit(),
-            ),
-            _ => return,
-        };
+        let (kind, content, title, slug, topics, attachments, new_entry, event, entry_edit) =
+            match &self.screen {
+                Screen::Compose(s) => (
+                    s.kind.clone(),
+                    s.content.clone(),
+                    s.title_to_send(),
+                    s.slug_to_send(),
+                    s.parse_topics(),
+                    // Already validated by `try_submit`, which refuses to submit
+                    // a track it could not parse.
+                    s.attachments_to_send(),
+                    // Everything a new entry carries, its event and the
+                    // replies switch included (v0.9.8).
+                    s.new_entry_to_send(),
+                    // A guild thread's event, likewise already checked.
+                    s.event_to_send(),
+                    // The only correct source for an entry edit: it diffs against
+                    // the snapshot the kind carries, so untouched fields are
+                    // omitted and the server leaves them alone (§ Edit Entry).
+                    s.entry_edit(),
+                ),
+                _ => return,
+            };
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
             match kind {
                 ComposeKind::NewEntry => {
                     let result = client
-                        .create_entry(
-                            &content,
-                            title.as_deref(),
-                            slug.as_deref(),
-                            &topics,
-                            is_public,
-                            is_nsfw,
-                            content_warning.as_deref(),
-                            &attachments,
-                        )
+                        .create_entry(&new_entry)
                         .await
                         .map(|created| (created.post_id, created.slug))
                         .map_err(|e| note_api_err(&tx, e));
@@ -7883,6 +8233,7 @@ impl App {
                             title.as_deref(),
                             slug.as_deref(),
                             &topics,
+                            event.as_ref(),
                         )
                         .await
                         .map(|created| created.post_id)
@@ -8279,6 +8630,10 @@ fn note_api_err(tx: &mpsc::UnboundedSender<BgEvent>, e: ApiError) -> String {
         ApiSignal::RateLimited {
             retry_after_secs: e.retry_after_secs().unwrap_or(5),
         }
+    } else if let Some(status) = e.account_status() {
+        // Banned, deleted or deletion-pending: no call will succeed, whatever
+        // this one was, so it ends the session with its reason.
+        ApiSignal::AccountRefused(status)
     } else if matches!(
         e,
         ApiError::Api {
@@ -8348,7 +8703,7 @@ async fn cmail_conversation_poll_loop(
                         .send(BgEvent::CmailLive {
                             conversation_id: conversation_id.clone(),
                             epoch,
-                            messages,
+                            updates: messages.into_iter().map(CmailMessageUpdate::Full).collect(),
                         })
                         .is_err()
                 {
@@ -8437,18 +8792,19 @@ async fn cmail_stream_loop(
             }
             match ev {
                 Ok(SseEvent {
-                    kind: SseEventKind::Put | SseEventKind::Patch,
+                    kind: kind @ (SseEventKind::Put | SseEventKind::Patch),
                     data,
                 }) => {
                     let path_str = data.get("path").and_then(|p| p.as_str()).unwrap_or("/");
                     let payload = data.get("data").unwrap_or(&serde_json::Value::Null);
-                    let messages = messages_from_rtdb_event(path_str, payload);
-                    if !messages.is_empty()
+                    // Patches too: since v0.9.8 a delete can arrive as one.
+                    let updates = cmail_message_updates_from_rtdb_event(kind, path_str, payload);
+                    if !updates.is_empty()
                         && tx
                             .send(BgEvent::CmailLive {
                                 conversation_id: conversation_id.clone(),
                                 epoch,
-                                messages,
+                                updates,
                             })
                             .is_err()
                     {
@@ -9356,6 +9712,49 @@ fn now_millis() -> i64 {
 fn is_mute_command(content: &str) -> bool {
     let head = content.split_whitespace().next().unwrap_or_default();
     matches!(head, "/mute" | "/unmute" | "/muted" | "/unmuteall")
+}
+
+/// What shuffle says while it looks for a first track: which genre, when the
+/// config keeps it to one.
+fn shuffle_hunting(genre: Option<&str>) -> String {
+    match genre {
+        Some(genre) => format!("shuffle on · finding {genre} tracks…"),
+        None => "shuffle on · finding a jukebox post…".to_string(),
+    }
+}
+
+/// `text` as a sentence: capitalised, with a full stop. For the reasons the
+/// login screen shows after a logout, which are written as fragments for
+/// toasts.
+fn sentence(text: &str) -> String {
+    let mut chars = text.trim().chars();
+    let mut out: String = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => return String::new(),
+    };
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+/// The line to show for a refused attend (v0.9.8 § Attend), whose `400`,
+/// `403`, `404` and `409` each mean something specific. `None` for anything
+/// else, which then goes through the ordinary signal path.
+///
+/// An account refusal is never one of these: it is its own error type, and
+/// has to reach the signal path so the session ends with the right reason.
+fn attend_error(e: &ApiError) -> Option<String> {
+    let ApiError::Api { code, .. } = e else {
+        return None;
+    };
+    match code {
+        ErrorCode::Conflict => Some("attendance has closed for this event".to_string()),
+        ErrorCode::Forbidden => Some("you can't attend this event".to_string()),
+        ErrorCode::ValidationError => Some("this post has no event".to_string()),
+        ErrorCode::NotFound => Some("that post is gone".to_string()),
+        _ => None,
+    }
 }
 
 /// The line to show for a refused cIRC delete (§ Delete Your Message), which
@@ -10409,6 +10808,120 @@ mod tests {
             .pending_logout
             .as_deref()
             .is_some_and(|r| r.contains("expired")));
+    }
+
+    #[test]
+    fn an_account_refusal_ends_the_session_and_says_why() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let msg = note_api_err(
+            &tx,
+            ApiError::Account {
+                status: cs_api::AccountStatus::Deleted,
+                message: "Account is deleted".into(),
+            },
+        );
+        assert!(msg.contains("deleted"), "{msg}");
+        assert!(matches!(
+            drain_signal(&mut rx),
+            ApiSignal::AccountRefused(cs_api::AccountStatus::Deleted)
+        ));
+
+        let mut app = test_app();
+        app.handle_api_signal(ApiSignal::AccountRefused(cs_api::AccountStatus::Banned));
+        assert!(app.pending_logout.is_none(), "already on login");
+
+        app.screen = Screen::Feed(FeedScreen::new());
+        app.pending_logout = Some("Session expired — please sign in again.".into());
+        app.handle_api_signal(ApiSignal::AccountRefused(
+            cs_api::AccountStatus::DeletionPending,
+        ));
+        assert_eq!(
+            app.pending_logout.as_deref(),
+            Some("Your account is scheduled for deletion, sign in again to keep it."),
+            "the real reason replaces the generic one"
+        );
+    }
+
+    #[test]
+    fn attendance_reaches_a_post_under_another_screen() {
+        let mut app = test_app();
+        let mut entry = test_entry("p1");
+        entry.event = Some(cs_api::Event {
+            title: "Party".into(),
+            location: None,
+            link: None,
+            start_at: time::OffsetDateTime::now_utc() + time::Duration::days(2),
+            end_at: None,
+            utc_offset_minutes: 0,
+        });
+        app.screen = Screen::PostDetail(PostDetailScreen::new(entry));
+        if let Screen::PostDetail(s) = &mut app.screen {
+            s.attend_pending = true;
+        }
+        app.push_screen(Screen::Compose(ComposeScreen::new(
+            ComposeKind::NewEntry,
+            "draft".into(),
+        )));
+        app.handle_bg_event(BgEvent::Attendance {
+            post_id: "p1".into(),
+            toggled: true,
+            result: Ok(cs_api::Attendance {
+                post_id: "p1".into(),
+                attending: true,
+                attendees_count: 1,
+                open: true,
+            }),
+        });
+        app.pop_screen();
+        let Screen::PostDetail(s) = &app.screen else {
+            panic!("post detail");
+        };
+        assert!(!s.attend_pending, "the key works again");
+        assert!(s.attendance.as_ref().is_some_and(|a| a.attending));
+    }
+
+    #[test]
+    fn shuffle_says_which_genre_it_is_looking_for() {
+        assert_eq!(
+            shuffle_hunting(Some("ambient")),
+            "shuffle on · finding ambient tracks…"
+        );
+        assert_eq!(
+            shuffle_hunting(None),
+            "shuffle on · finding a jukebox post…"
+        );
+    }
+
+    #[test]
+    fn a_sentence_is_capitalised_and_stopped() {
+        assert_eq!(
+            sentence("your account is banned"),
+            "Your account is banned."
+        );
+        assert_eq!(sentence("done."), "Done.");
+        assert_eq!(sentence(""), "");
+    }
+
+    #[test]
+    fn attend_refusals_say_what_they_mean() {
+        let api = |code| ApiError::Api {
+            code,
+            message: String::new(),
+            status: code.http_status(),
+        };
+        assert!(attend_error(&api(ErrorCode::Conflict))
+            .unwrap()
+            .contains("closed"));
+        assert!(attend_error(&api(ErrorCode::ValidationError))
+            .unwrap()
+            .contains("no event"));
+        assert!(attend_error(&api(ErrorCode::InternalError)).is_none());
+        // An account refusal goes to the signal path, never a per-action line.
+        let account = ApiError::Account {
+            status: cs_api::AccountStatus::Banned,
+            message: String::new(),
+        };
+        assert!(attend_error(&account).is_none());
     }
 
     #[test]

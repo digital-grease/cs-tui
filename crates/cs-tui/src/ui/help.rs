@@ -147,8 +147,20 @@ const POSTS: &[Row] = &[
         desc: "show / hide a post behind its content warning (post detail)",
     },
     Row {
+        keys: "a",
+        desc: "attend an event, or stop attending it (post detail). Attending closes when the event ends, or when it starts if it has no end",
+    },
+    Row {
+        keys: "A",
+        desc: "show who is going to an event; press again for more, and once everyone is listed to hide the list (post detail)",
+    },
+    Row {
         keys: "",
         desc: "the server allows an edit for 5 minutes after posting, on supporter accounts",
+    },
+    Row {
+        keys: "",
+        desc: "a post whose author turned replies off shows \"replies off\", and R and Q say so instead of opening the editor",
     },
 ];
 
@@ -349,6 +361,10 @@ const CMAIL: &[Row] = &[
         desc: NEW_LINE,
     },
     Row {
+        keys: "d then y",
+        desc: "delete your own message, with the composer unfocused (it can't be undone; it stays as a deleted marker for both of you)",
+    },
+    Row {
         keys: "o",
         desc: "open the image or GIF, or play the track",
     },
@@ -377,7 +393,7 @@ const JUKEBOX: &[Row] = &[
     },
     Row {
         keys: "S",
-        desc: "shuffle: play random jukebox posts (press while idle to start)",
+        desc: "shuffle: play random jukebox posts (press while idle to start). Set shuffle_genre in config.toml to keep it to one genre",
     },
     Row {
         keys: "< / >",
@@ -405,6 +421,14 @@ const EDITOR: &[Row] = &[
     Row {
         keys: "track",
         desc: "a post or reply may carry one jukebox track, typed on the options screen as `youtube url | artist | title | genre` — the same shape as /song in chat, except that a post needs all four parts. Clearing the field on an edit removes the track. Images are uploaded on the website and go inline in the body as markdown",
+    },
+    Row {
+        keys: "event",
+        desc: "a post or guild thread may carry one event: type its title on the options screen and its start, end, place and link appear. Times are YYYY-MM-DD HH:MM in your configured timezone, or add an offset (2026-12-24 19:00 -05:00); an end can be just HH:MM. Clearing the title on an edit removes the event, and attendees are told",
+    },
+    Row {
+        keys: "no replies",
+        desc: "a new post can turn replies off for everyone, you included. It can't be changed after posting",
     },
     Row {
         keys: "Esc / Ctrl+C",

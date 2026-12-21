@@ -134,6 +134,17 @@ pub struct Entry {
     #[serde(default, deserialize_with = "null_as_default")]
     pub attachments: Vec<Attachment>,
 
+    /// Nobody can reply to this entry, its author included (v0.9.8 § Create
+    /// Entry). Fixed once published. Clients hide their reply action; a reply
+    /// sent anyway is a `403`.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub replies_disabled: bool,
+
+    /// The entry's event, if it has one (v0.9.8 § Events). Decoded leniently:
+    /// an unreadable event is dropped rather than costing the entry.
+    #[serde(default, deserialize_with = "crate::events::lenient_event")]
+    pub event: Option<crate::events::Event>,
+
     /// Guild context, present only on a guild forum thread.
     ///
     /// These used to live on [`GuildThread`](crate::GuildThread) alone, because

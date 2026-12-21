@@ -104,6 +104,29 @@ const FIELDS: &[FieldSpec] = &[
         label: "notify on poke",
         kind: FieldKind::Bool { default_on: false },
     },
+    // v0.9.8 § Event notifications: "Each type can be switched off under
+    // `notifications`". Something that can be switched off is on until it is,
+    // so these four default on.
+    FieldSpec {
+        key: "notif.event_starting",
+        label: "notify when an event I'm attending starts",
+        kind: FieldKind::Bool { default_on: true },
+    },
+    FieldSpec {
+        key: "notif.event_attending",
+        label: "notify when someone attends my event",
+        kind: FieldKind::Bool { default_on: true },
+    },
+    FieldSpec {
+        key: "notif.event_rescheduled",
+        label: "notify when an event I'm attending moves",
+        kind: FieldKind::Bool { default_on: true },
+    },
+    FieldSpec {
+        key: "notif.event_cancelled",
+        label: "notify when an event I'm attending is cancelled",
+        kind: FieldKind::Bool { default_on: true },
+    },
     FieldSpec {
         key: "iconTheme",
         label: "icon theme",
@@ -195,6 +218,18 @@ impl SettingsScreen {
                         "notif.bookmark" => self.bools[i] = s.notifications.bookmark,
                         "notif.reply" => self.bools[i] = s.notifications.reply,
                         "notif.poke" => self.bools[i] = s.notifications.poke,
+                        "notif.event_starting" => {
+                            self.bools[i] = s.notifications.event_starting;
+                        }
+                        "notif.event_attending" => {
+                            self.bools[i] = s.notifications.event_attending;
+                        }
+                        "notif.event_rescheduled" => {
+                            self.bools[i] = s.notifications.event_rescheduled;
+                        }
+                        "notif.event_cancelled" => {
+                            self.bools[i] = s.notifications.event_cancelled;
+                        }
                         "iconTheme" => self.texts[i] = s.icon_theme.clone().unwrap_or_default(),
                         "imagePixelSize" => {
                             self.texts[i] = s.image_pixel_size.clone().unwrap_or_default();
@@ -313,6 +348,22 @@ impl SettingsScreen {
                 }
                 "notif.poke" => {
                     notif.poke = self.bools[i];
+                    notif_dirty = true;
+                }
+                "notif.event_starting" => {
+                    notif.event_starting = self.bools[i];
+                    notif_dirty = true;
+                }
+                "notif.event_attending" => {
+                    notif.event_attending = self.bools[i];
+                    notif_dirty = true;
+                }
+                "notif.event_rescheduled" => {
+                    notif.event_rescheduled = self.bools[i];
+                    notif_dirty = true;
+                }
+                "notif.event_cancelled" => {
+                    notif.event_cancelled = self.bools[i];
                     notif_dirty = true;
                 }
                 "timeDisplayFormat" => u.time_display_format = Some(self.texts[i].clone()),
@@ -487,6 +538,10 @@ mod tests {
                 bookmark: Some(true),
                 reply: Some(true),
                 poke: Some(true),
+                event_starting: Some(true),
+                event_attending: Some(true),
+                event_rescheduled: Some(true),
+                event_cancelled: Some(true),
                 ..Default::default()
             },
             icon_theme: Some("x".into()),
@@ -670,6 +725,19 @@ mod tests {
         let update = s.build_update();
         assert!(update.notifications.is_some());
         assert_eq!(update.notifications.unwrap().bookmark, Some(true));
+    }
+
+    #[test]
+    fn an_unset_event_notification_reads_on_and_its_first_toggle_turns_it_off() {
+        let mut s = SettingsScreen::new();
+        s.apply_loaded(Ok(Settings::default()));
+        s.focused = idx("notif.event_starting");
+        s.handle_key(key(KeyCode::Char(' '), KeyModifiers::empty()));
+        let notif = s.build_update().notifications.expect("grouped");
+        assert_eq!(notif.event_starting, Some(false));
+        assert_eq!(notif.event_cancelled, None, "only what changed is sent");
+        let v = serde_json::to_value(&notif).unwrap();
+        assert_eq!(v, serde_json::json!({"event_starting": false}));
     }
 
     #[test]

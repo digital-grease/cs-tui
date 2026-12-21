@@ -33,7 +33,9 @@ use crate::client::Client;
 use crate::endpoint::EndpointKey;
 use crate::envelope::Cursor;
 use crate::error::{ApiError, Result};
-use crate::message::{message_len, AudioAttachment, MessageExtras, MessageStyle, MAX_MESSAGE_LEN};
+use crate::message::{
+    message_len, AudioAttachment, MessageExtras, MessageStyle, TarotCard, MAX_MESSAGE_LEN,
+};
 use crate::rtdb::SseEventKind;
 use crate::types::{null_as_default, validate_flag_reason, FlagBody, FlagResponse};
 
@@ -194,6 +196,12 @@ pub struct CircMessagePatch {
     /// New fortune text.
     #[serde(default)]
     pub fortune_text: Option<String>,
+    /// New tarot-draw flag (v0.9.8).
+    #[serde(default)]
+    pub is_tarot: Option<bool>,
+    /// New tarot card (v0.9.8).
+    #[serde(default)]
+    pub tarot: Option<Box<TarotCard>>,
     /// New soft-delete flag. Set by a delete, which arrives as a patch.
     #[serde(default)]
     pub deleted: Option<bool>,
@@ -274,6 +282,12 @@ impl CircMessagePatch {
         }
         if let Some(fortune_text) = &self.fortune_text {
             extras.fortune_text = Some(fortune_text.clone());
+        }
+        if let Some(is_tarot) = self.is_tarot {
+            extras.is_tarot = is_tarot;
+        }
+        if let Some(tarot) = &self.tarot {
+            extras.tarot = Some(tarot.clone());
         }
         if let Some(deleted) = self.deleted {
             extras.deleted = deleted;
@@ -941,10 +955,13 @@ pub fn circ_message_updates_from_rtdb_event(
 ) -> Vec<CircMessageUpdate> {
     let partial = matches!(kind, SseEventKind::Patch);
     match rtdb_path_segments(path).as_slice() {
+        // At the root, a patch replaces each child it names outright, so a
+        // child is read like a put: whole when it looks whole, a fragment
+        // otherwise. Only below a message does a patch merge.
         [] => match data {
             Value::Object(map) => map
                 .iter()
-                .filter_map(|(id, value)| circ_message_update(partial, id, value))
+                .filter_map(|(id, value)| circ_message_update(false, id, value))
                 .collect(),
             _ => Vec::new(),
         },
@@ -1534,6 +1551,20 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].message_id(), "m1");
         assert!(updates[0].as_full().is_none());
+    }
+
+    #[test]
+    fn a_root_patch_child_that_is_a_whole_message_is_one() {
+        // A patch at the root replaces each child it names outright, so a
+        // whole message there is a new message, not a fragment to merge into
+        // one this client may not hold.
+        let data =
+            serde_json::json!({"m9":{"userId":"u1","username":"neo","content":"hi","timestamp":5}});
+        let updates = circ_message_updates_from_rtdb_event(SseEventKind::Patch, "/", &data);
+        assert!(
+            matches!(updates.as_slice(), [CircMessageUpdate::Full(m)] if m.id == "m9"),
+            "{updates:?}"
+        );
     }
 
     #[test]

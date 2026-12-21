@@ -328,7 +328,11 @@ impl Client {
                 // spent, and a transport error may well have reached the server
                 // and been counted there, so both keep the deduction rather than
                 // risk letting the client spend more than the server allows.
+                // An account refusal (v0.9.8) is a 403 as well, typed apart from
+                // the others so it can end the session, and the poke was no
+                // more charged for it.
                 if matches!(&e, ApiError::Api { status, .. } if matches!(*status, 400 | 403 | 404))
+                    || matches!(&e, ApiError::Account { .. })
                 {
                     self.refund_rate_limit(EndpointKey::UsersPoke, None);
                 }

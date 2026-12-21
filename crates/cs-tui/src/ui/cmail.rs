@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use cs_api::{
-    CmailConversation, CmailMessage, CmailPresence, CmailPresenceUpdate, CmailTypingResponse,
-    CmailTypingStatus, CmailUser,
+    CmailConversation, CmailMessage, CmailMessageUpdate, CmailPresence, CmailPresenceUpdate,
+    CmailTypingResponse, CmailTypingStatus, CmailUser,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -163,6 +163,13 @@ pub enum CmailIntent {
     /// Play the selected message's jukebox track (`o`), which outranks a
     /// picture on a message carrying both.
     PlayJukebox(super::audio::JukeboxTrack),
+    /// Delete one of the reader's own messages (`d`, v0.9.8 § Delete a
+    /// Message). It cannot be undone, so it goes through the `y` confirmation
+    /// unless `confirm_deletes` is off.
+    DeleteMessage {
+        conversation_id: String,
+        message_id: String,
+    },
     Quit,
     None,
 }
@@ -265,6 +272,8 @@ pub struct CmailScreen {
     revealed: HashSet<String>,
     /// The other participant's live typing state.
     typing: TypingState,
+    /// The message `d` armed for deletion, waiting for `y`.
+    confirming_delete: Option<String>,
     /// Raw bytes of images already fetched, keyed by URL. Same model as cIRC:
     /// decoding is lazy, at render time, once the target cell size is known.
     image_bytes: RefCell<HashMap<String, Vec<u8>>>,
@@ -374,6 +383,7 @@ impl CmailScreen {
             conv_filter: None,
             revealed: HashSet::new(),
             typing: TypingState::default(),
+            confirming_delete: None,
             image_bytes: RefCell::new(HashMap::new()),
             image_requested: RefCell::new(HashSet::new()),
             image_failed: RefCell::new(HashSet::new()),
@@ -441,6 +451,7 @@ impl CmailScreen {
     /// opened, so a prior thread's draft/pending sends — and the list filter —
     /// don't leak into it).
     fn reset_composer(&mut self) {
+        self.confirming_delete = None;
         self.draft.clear();
         self.composing = false;
         self.outgoing.clear();
@@ -576,6 +587,55 @@ impl CmailScreen {
         }
     }
 
+    /// Whether `m` is one the reader sent: anything not from the other
+    /// participant, since a conversation has two. Matched on the user id, or
+    /// on the handle when either side lacks one.
+    fn is_from_me(&self, m: &CmailMessage) -> bool {
+        let CmailMode::Conversation { conversation, .. } = &self.mode else {
+            return false;
+        };
+        let other = &conversation.other_user;
+        if !other.user_id.is_empty() && !m.sender_id.is_empty() {
+            return m.sender_id != other.user_id;
+        }
+        !m.sender_username
+            .trim()
+            .eq_ignore_ascii_case(other.username.trim())
+    }
+
+    /// The selected message's id when `d` may delete it: the reader's own, not
+    /// already deleted (deleting twice is a `409`).
+    fn selected_deletable_id(&self) -> Option<String> {
+        let m = self.selected_message()?;
+        (self.is_from_me(m) && !m.extras.deleted && !m.id.is_empty()).then(|| m.id.clone())
+    }
+
+    /// Turn a message into the tombstone § Delete a Message describes: the
+    /// content `[DELETED]`, every extra stripped, the name and time kept.
+    /// Answers whether the message was found.
+    pub fn mark_deleted(&mut self, conversation_id: &str, message_id: &str) -> bool {
+        let CmailMode::Conversation {
+            conversation,
+            messages,
+        } = &mut self.mode
+        else {
+            return false;
+        };
+        if conversation.conversation_id != conversation_id {
+            return false;
+        }
+        let Some(m) = messages.items.iter_mut().find(|m| m.id == message_id) else {
+            return false;
+        };
+        cs_api::CmailMessagePatch {
+            content: Some("[DELETED]".to_string()),
+            deleted: Some(true),
+        }
+        .apply_to(m);
+        self.revealed.remove(message_id);
+        true
+    }
+
     /// The message the reader has selected in the open conversation.
     fn selected_message(&self) -> Option<&CmailMessage> {
         match &self.mode {
@@ -637,6 +697,9 @@ impl CmailScreen {
     }
 
     pub fn handle_escape(&mut self) -> Option<CmailIntent> {
+        // Esc never confirms anything, and a delete armed here must not be
+        // waiting in whatever conversation opens next.
+        self.confirming_delete = None;
         match &mut self.mode {
             // First Esc closes the `/` filter box; otherwise fall through to the
             // app's back/menu behaviour.
@@ -765,6 +828,7 @@ impl CmailScreen {
             .cloned()
         {
             self.reset_composer();
+            self.confirming_delete = None;
             self.mode = CmailMode::Conversation {
                 conversation,
                 messages: TabState::loading(),
@@ -839,7 +903,19 @@ impl CmailScreen {
     /// conversation, de-duped by id and kept in timestamp order. If the view was
     /// pinned to the newest message it follows the new tail; otherwise the
     /// caller's scroll position is preserved.
+    #[cfg(test)]
     pub fn apply_live(&mut self, conversation_id: &str, incoming: Vec<CmailMessage>) {
+        self.apply_live_updates(
+            conversation_id,
+            incoming.into_iter().map(CmailMessageUpdate::Full).collect(),
+        );
+    }
+
+    /// [`Self::apply_live`] for the stream's mixed updates: whole messages are
+    /// merged as there, and a patch (how a delete can arrive, v0.9.8) is
+    /// folded into the message it names. A patch for a message not held is
+    /// dropped rather than shown as a nameless half-message.
+    pub fn apply_live_updates(&mut self, conversation_id: &str, updates: Vec<CmailMessageUpdate>) {
         let messages = match &mut self.mode {
             CmailMode::Conversation {
                 conversation,
@@ -847,7 +923,27 @@ impl CmailScreen {
             } if conversation.conversation_id == conversation_id => messages,
             _ => return,
         };
-        let fresh: Vec<CmailMessage> = incoming.into_iter().filter(|m| !m.id.is_empty()).collect();
+        let mut fresh: Vec<CmailMessage> = Vec::new();
+        for update in updates {
+            match update {
+                // A delete cannot be undone (§ Delete a Message), so a copy
+                // from before it, such as a poll that left before the delete
+                // landed, must not bring the text back.
+                CmailMessageUpdate::Full(m)
+                    if messages
+                        .items
+                        .iter()
+                        .any(|held| held.id == m.id && held.extras.deleted)
+                        && !m.extras.deleted => {}
+                CmailMessageUpdate::Full(m) if !m.id.is_empty() => fresh.push(m),
+                CmailMessageUpdate::Full(_) => {}
+                CmailMessageUpdate::Partial { id, patch } => {
+                    if let Some(held) = messages.items.iter_mut().find(|m| m.id == id) {
+                        patch.apply_to(held);
+                    }
+                }
+            }
+        }
         if fresh.is_empty() {
             return;
         }
@@ -1408,6 +1504,14 @@ impl CmailScreen {
                 ))),
                 rows[1],
             );
+        } else if self.confirming_delete.is_some() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "delete this message? it can't be undone · y=yes, any other key=cancel",
+                    theme.warning_style(),
+                ))),
+                area,
+            );
         } else {
             let mut hint = String::from("c compose · ");
             if scrolled_up {
@@ -1432,6 +1536,9 @@ impl CmailScreen {
                         "v reveal · "
                     });
                 }
+            }
+            if self.selected_deletable_id().is_some() {
+                hint.push_str("d delete · ");
             }
             hint.push_str("r refresh · esc back");
             frame.render_widget(
@@ -1494,8 +1601,10 @@ impl CmailScreen {
                 draft: self.draft.clone(),
             },
             KeyCode::Enter => {
-                let content = self.draft.trim().to_string();
-                if content.is_empty() {
+                // An `/art` draft keeps its leading spaces, which are the
+                // picture; everything else is trimmed as it always was.
+                let content = super::art::send_content(&self.draft);
+                if content.trim().is_empty() {
                     return CmailIntent::None;
                 }
                 // The server posts anything it does not recognize as literal
@@ -1510,17 +1619,28 @@ impl CmailScreen {
                 // warning with the draft kept. Length first: over 2048
                 // characters the API refuses the send outright, and it would
                 // land in the outgoing strip as a failure a retry cannot fix.
+                // `/art` reached C-Mail in v0.9.8 with the same 80 by 25 canvas
+                // (§ Commands), checked first for the reason cIRC does: any
+                // picture inside it is under the length limit too.
+                let art = super::art::is_art_draft(&content);
+                if art {
+                    if let Some(warning) = super::art::art_canvas_notice(&content) {
+                        return CmailIntent::Warn(warning);
+                    }
+                }
                 if let Some(warning) = composer::length_limit_notice(&content) {
                     return CmailIntent::Warn(warning);
                 }
                 // Past ten lines the server runs the rest together rather than
-                // refusing. No `/art` exemption: it is cIRC-only, refused above.
-                // No exemption for a styled message either: only cIRC's section
-                // says its line breaks become spaces.
-                if let Some(notice) =
-                    composer::line_limit_notice(&content, super::commands::Surface::Cmail)
-                {
-                    return CmailIntent::Warn(notice);
+                // refusing. Art keeps its own canvas instead, checked above. No
+                // exemption for a styled message: only cIRC's section says its
+                // line breaks become spaces.
+                if !art {
+                    if let Some(notice) =
+                        composer::line_limit_notice(&content, super::commands::Surface::Cmail)
+                    {
+                        return CmailIntent::Warn(notice);
+                    }
                 }
                 // Show it immediately; the echo/reload replaces it.
                 self.outgoing.push(Outgoing {
@@ -1567,7 +1687,35 @@ impl CmailScreen {
     }
 
     fn handle_browse_key(&mut self, key: KeyEvent, conversation_id: &str) -> CmailIntent {
+        // Two-step delete: `d` armed it and only `y` goes through; anything
+        // else cancels, as everywhere else in the app.
+        if let Some(message_id) = self.confirming_delete.take() {
+            return if key.code == KeyCode::Char('y') {
+                CmailIntent::DeleteMessage {
+                    conversation_id: conversation_id.to_string(),
+                    message_id,
+                }
+            } else {
+                CmailIntent::None
+            };
+        }
         match key.code {
+            // `d` deletes the selected message when it is the reader's own
+            // (v0.9.8 § Delete a Message: the other person's is a `403`).
+            KeyCode::Char('d') => match self.selected_deletable_id() {
+                Some(message_id) if crate::config::get().confirm_deletes => {
+                    self.confirming_delete = Some(message_id);
+                    CmailIntent::None
+                }
+                Some(message_id) => CmailIntent::DeleteMessage {
+                    conversation_id: conversation_id.to_string(),
+                    message_id,
+                },
+                None if self.selected_message().is_some_and(|m| !self.is_from_me(m)) => {
+                    CmailIntent::Warn("you can only delete your own messages".to_string())
+                }
+                None => CmailIntent::None,
+            },
             // `i` is deliberately not bound here: the shell's global inline-image
             // toggle claims it on every screen that isn't capturing text, so an
             // arm for it would never run.
@@ -3350,6 +3498,162 @@ mod tests {
             None,
         );
         assert!(screen_text(&gif, 70, 12).contains("o open"));
+    }
+
+    #[test]
+    fn art_reaches_cmail_with_its_indentation_and_its_canvas() {
+        // v0.9.8 § Commands: `/art` is no longer cIRC-only.
+        let mut s = open_with_messages(vec![message("m1", "hi", 1_000)], None);
+        s.handle_key(key(KeyCode::Char('c')));
+        let picture = "/art\n  /\\_/\\\n ( o.o )\n";
+        s.draft = picture.to_string();
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter)),
+            CmailIntent::SendMessage {
+                conversation_id: "c1".into(),
+                content: "/art\n  /\\_/\\\n ( o.o )".into(),
+            },
+            "leading spaces are the picture"
+        );
+
+        // Taller than ten lines is fine for art, taller than its canvas is not.
+        s.handle_key(key(KeyCode::Char('c')));
+        s.draft = format!("/art\n{}", "#\n".repeat(12));
+        assert!(matches!(
+            s.handle_key(key(KeyCode::Enter)),
+            CmailIntent::SendMessage { .. }
+        ));
+        s.handle_key(key(KeyCode::Char('c')));
+        s.draft = format!("/art\n{}", "#\n".repeat(30));
+        assert!(matches!(
+            s.handle_key(key(KeyCode::Enter)),
+            CmailIntent::Warn(w) if w.contains("art too tall")
+        ));
+    }
+
+    // ---- deleting your own message (v0.9.8 § Delete a Message) -------------
+
+    fn mine(id: &str, content: &str, timestamp: i64) -> CmailMessage {
+        CmailMessage {
+            sender_id: "uid-me".into(),
+            sender_username: "me".into(),
+            ..message(id, content, timestamp)
+        }
+    }
+
+    #[test]
+    fn d_then_y_deletes_your_own_message() {
+        let mut s = open_with_messages(vec![mine("m1", "oops", 1_000)], None);
+        assert!(screen_text(&s, 70, 12).contains("d delete"));
+        assert_eq!(s.handle_key(key(KeyCode::Char('d'))), CmailIntent::None);
+        assert!(screen_text(&s, 90, 12).contains("can't be undone"));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('y'))),
+            CmailIntent::DeleteMessage {
+                conversation_id: "c1".into(),
+                message_id: "m1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn any_other_key_cancels_the_delete() {
+        let mut s = open_with_messages(vec![mine("m1", "oops", 1_000)], None);
+        s.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(s.handle_key(key(KeyCode::Char('n'))), CmailIntent::None);
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('y'))),
+            CmailIntent::None,
+            "the arming is gone"
+        );
+    }
+
+    #[test]
+    fn leaving_the_conversation_disarms_the_delete() {
+        let mut s = open_with_messages(vec![mine("m1", "oops", 1_000)], None);
+        s.handle_key(key(KeyCode::Char('d')));
+        s.handle_escape();
+        s.open_conversation("c1");
+        s.apply_messages("c1", true, Ok((vec![mine("m1", "oops", 1_000)], None)));
+        assert!(!screen_text(&s, 90, 12).contains("can't be undone"));
+        assert_eq!(s.handle_key(key(KeyCode::Char('y'))), CmailIntent::None);
+    }
+
+    #[test]
+    fn a_stale_copy_never_undeletes_a_tombstone() {
+        // A poll that left before the delete landed can answer after it. A
+        // delete cannot be undone (§ Delete a Message), so its copy loses.
+        let mut s = open_with_messages(vec![mine("m1", "oops", 1_000)], None);
+        assert!(s.mark_deleted("c1", "m1"));
+        s.apply_live("c1", vec![mine("m1", "oops", 1_000)]);
+        let held = s.selected_message().unwrap();
+        assert!(held.extras.deleted);
+        assert_eq!(held.content, "[DELETED]");
+    }
+
+    #[test]
+    fn the_other_persons_message_cannot_be_deleted() {
+        let mut s = open_with_messages(vec![message("m1", "hi", 1_000)], None);
+        assert!(!screen_text(&s, 70, 12).contains("d delete"));
+        assert!(matches!(
+            s.handle_key(key(KeyCode::Char('d'))),
+            CmailIntent::Warn(m) if m.contains("your own")
+        ));
+    }
+
+    #[test]
+    fn a_deleted_message_becomes_a_tombstone_and_cannot_be_deleted_again() {
+        let mut s = open_with_messages(
+            vec![CmailMessage {
+                extras: cs_api::MessageExtras {
+                    gif_url: Some("https://cdn.example/a.gif".into()),
+                    ..cs_api::MessageExtras::default()
+                },
+                ..mine("m1", "look", 1_000)
+            }],
+            None,
+        );
+        assert!(s.mark_deleted("c1", "m1"));
+        let held = s.selected_message().unwrap();
+        assert!(held.extras.deleted);
+        assert_eq!(held.extras.gif_url, None);
+        assert_eq!(held.content, "[DELETED]");
+        assert_eq!(s.handle_key(key(KeyCode::Char('d'))), CmailIntent::None);
+        assert!(
+            !s.mark_deleted("other", "m1"),
+            "only in its own conversation"
+        );
+    }
+
+    #[test]
+    fn a_live_delete_patch_reaches_the_held_message() {
+        let mut s = open_with_messages(vec![message("m1", "secret", 1_000)], None);
+        s.apply_live_updates(
+            "c1",
+            vec![
+                CmailMessageUpdate::Partial {
+                    id: "m1".into(),
+                    patch: cs_api::CmailMessagePatch {
+                        content: Some("[DELETED]".into()),
+                        deleted: Some(true),
+                    },
+                },
+                // A patch for a message not held is not a new message.
+                CmailMessageUpdate::Partial {
+                    id: "m9".into(),
+                    patch: cs_api::CmailMessagePatch {
+                        content: Some("ghost".into()),
+                        deleted: None,
+                    },
+                },
+            ],
+        );
+        let CmailMode::Conversation { messages, .. } = &s.mode else {
+            panic!("conversation");
+        };
+        assert_eq!(messages.items.len(), 1);
+        assert!(messages.items[0].extras.deleted);
+        assert!(!screen_text(&s, 70, 12).contains("secret"));
     }
 
     #[test]

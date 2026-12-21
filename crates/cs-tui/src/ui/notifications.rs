@@ -51,6 +51,13 @@ pub enum NotificationsIntent {
         post_id: String,
         highlight_reply_id: Option<String>,
     },
+    /// Navigate to a post named only by its author and slug, which is how the
+    /// event notifications point at their entry (v0.9.8 § Event
+    /// notifications: "`postSlug` and `authorUsername` for the deep link").
+    OpenPostBySlug {
+        username: String,
+        slug: String,
+    },
     /// Open the C-Mail conversation with the sender of a `dm_message`
     /// notification.
     OpenCmail {
@@ -79,6 +86,8 @@ pub enum NotifTypeFilter {
     Mentions,
     Replies,
     Social,
+    /// The four event notifications (v0.9.8).
+    Events,
     System,
 }
 
@@ -88,7 +97,8 @@ impl NotifTypeFilter {
             Self::All => Self::Mentions,
             Self::Mentions => Self::Replies,
             Self::Replies => Self::Social,
-            Self::Social => Self::System,
+            Self::Social => Self::Events,
+            Self::Events => Self::System,
             Self::System => Self::All,
         }
     }
@@ -99,6 +109,7 @@ impl NotifTypeFilter {
             Self::Mentions => "mentions",
             Self::Replies => "replies",
             Self::Social => "social",
+            Self::Events => "events",
             Self::System => "system",
         }
     }
@@ -136,6 +147,12 @@ impl NotifTypeFilter {
                 GuildNewThread,
                 GiftReceived,
                 GiftSent,
+            ],
+            Self::Events => vec![
+                EventStarting,
+                EventAttending,
+                EventRescheduled,
+                EventCancelled,
             ],
             // Everything the platform says about the reader's own account:
             // roles, permissions, restrictions, and the two posting-limit
@@ -280,6 +297,19 @@ impl NotificationsScreen {
                             return NotificationsIntent::OpenSelected {
                                 post_id: post_id.clone(),
                                 highlight_reply_id: n.reply_id().map(String::from),
+                            };
+                        }
+                    }
+                    // No target, but the author and slug the event
+                    // notifications carry for their deep link (v0.9.8).
+                    if let (Some(username), Some(slug)) = (
+                        n.metadata.author_username.as_deref(),
+                        n.metadata.post_slug.as_deref(),
+                    ) {
+                        if !username.trim().is_empty() && !slug.trim().is_empty() {
+                            return NotificationsIntent::OpenPostBySlug {
+                                username: username.trim().to_string(),
+                                slug: slug.trim().to_string(),
                             };
                         }
                     }
@@ -563,9 +593,8 @@ fn reason_text(n: &Notification) -> Option<&str> {
 fn summary_style(n: &Notification, theme: &Theme) -> Style {
     use NotificationType::*;
     match n.kind {
-        SystemBan | PostCooldown | RateLimitWarning | ApiAccessRemoved | EditAccessRemoved => {
-            theme.warning_style()
-        }
+        SystemBan | PostCooldown | RateLimitWarning | ApiAccessRemoved | EditAccessRemoved
+        | EventCancelled => theme.warning_style(),
         _ => theme.base(),
     }
 }
@@ -600,6 +629,21 @@ fn with_message_preview(summary: String, n: &Notification) -> String {
             super::cmail::one_line_preview(text, MESSAGE_PREVIEW_CHARS)
         ),
         None => summary,
+    }
+}
+
+/// How an event notification names its event: the title in quotes, or a
+/// plain "an event" when the server sent none.
+fn event_name(n: &Notification) -> String {
+    match n
+        .metadata
+        .event_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        Some(title) => format!("\"{}\"", super::cmail::one_line_preview(title, 60)),
+        None => "an event".to_string(),
     }
 }
 
@@ -668,6 +712,22 @@ fn summarize(n: &Notification, actor: &str) -> String {
         RateLimitWarning => "you're approaching a posting limit".to_string(),
         GiftReceived => format!("@{actor} sent you a gift"),
         GiftSent => format!("your gift reached @{actor}"),
+        // v0.9.8 § Event notifications. The title is the thing to recognise,
+        // so it leads; the start is shown in the reader's own zone.
+        EventStarting => format!("{} is starting", event_name(n)),
+        EventAttending => format!("@{actor} is going to {}", event_name(n)),
+        EventRescheduled => match n.metadata.event_start() {
+            Some(start) => {
+                let rt = crate::config::get();
+                format!(
+                    "{} moved to {}",
+                    event_name(n),
+                    super::event::format_instant(start, rt.tz_configured.then_some(rt.tz_offset))
+                )
+            }
+            None => format!("{} was rescheduled", event_name(n)),
+        },
+        EventCancelled => format!("{} was cancelled", event_name(n)),
         // A type this build has never heard of. If it arrives without an actor,
         // or with the "system" sentinel, it is about the reader's own account
         // (§ Notification object) and must not be dressed up as somebody's
@@ -1313,7 +1373,8 @@ mod tests {
     fn type_filter_wraps_back_to_all() {
         let mut s = NotificationsScreen::new();
         seed(&mut s, vec![], None);
-        for _ in 0..5 {
+        // All, mentions, replies, social, events, system, and back.
+        for _ in 0..6 {
             s.handle_key(key(KeyCode::Char('t')));
             s.list.loading = false; // let the next press through
         }

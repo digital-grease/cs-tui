@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::endpoint::EndpointKey;
 use crate::envelope::{Cursor, Data, ErrorEnvelope, Page};
-use crate::error::{ApiError, ErrorCode, Result};
+use crate::error::{AccountStatus, ApiError, ErrorCode, Result};
 use crate::rate_limit::EndpointLimiter;
 use crate::tokens::Tokens;
 use crate::DEFAULT_BASE_URL;
@@ -561,8 +561,15 @@ impl Client {
 /// telling "offline" from "signed out" is exactly what the UI uses them for.
 /// `RateLimited` passes through too, it carries a retry hint worth showing and
 /// no caller treats it as an uncharged rejection.
+///
+/// So does an [`ApiError::Account`] refusal (v0.9.8 § Refresh Token returns the
+/// login `403`s for a banned, deleted or deletion-pending account). It ends the
+/// session just as `Unauthorized` would, but it says why, and that is the only
+/// thing the user can act on. It is not an `Api` status either, so no caller
+/// can read it as its own request being rejected.
 fn refresh_failure(e: ApiError) -> ApiError {
     match e {
+        ApiError::Account { .. } => e,
         ApiError::Api { status, .. } if (400..500).contains(&status) => ApiError::Unauthorized,
         ApiError::Unauthorized => ApiError::Unauthorized,
         other => other,
@@ -644,6 +651,17 @@ fn parse_error_body(status: StatusCode, body: &[u8]) -> ApiError {
     if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(body) {
         if env.error.code == ErrorCode::Unauthorized {
             return ApiError::Unauthorized;
+        }
+        // v0.9.8: login, refresh and every authenticated endpoint refuse a
+        // banned, deleted or deletion-pending account with a 403. Those are not
+        // about the request, so they leave the per-action error type.
+        if status == StatusCode::FORBIDDEN {
+            if let Some(account) = AccountStatus::classify(env.error.code, &env.error.message) {
+                return ApiError::Account {
+                    status: account,
+                    message: env.error.message,
+                };
+            }
         }
         return ApiError::Api {
             code: env.error.code,
@@ -1017,6 +1035,92 @@ mod tests {
             c.time_until_writable(EndpointKey::UsersPoke),
             Duration::ZERO,
             "the one attempt that went out was refunded exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_refused_for_the_account_says_why() {
+        // v0.9.8 § Refresh Token: a banned, deleted or deletion-pending account
+        // gets the login 403s from refresh too. Recasting those to a bare
+        // `Unauthorized` would log the user out as "session expired" and leave
+        // them signing in again only to be told the real reason.
+        for (code, message, want) in [
+            ("BANNED", "Account banned", AccountStatus::Banned),
+            ("FORBIDDEN", "Account is deleted", AccountStatus::Deleted),
+            (
+                "FORBIDDEN",
+                "Account is scheduled for deletion. Sign in again to keep it.",
+                AccountStatus::DeletionPending,
+            ),
+        ] {
+            let refused = response(
+                "403 Forbidden",
+                &[],
+                &format!(r#"{{"error":{{"code":"{code}","message":"{message}"}}}}"#),
+            );
+            let c = client_served_by(vec![unauthorized(), refused]).await;
+            let err = c
+                .send_with_refresh::<()>(
+                    EndpointKey::UsersPoke,
+                    None,
+                    Method::POST,
+                    "/v1/users/bob/poke",
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.account_status(), Some(want), "{message}: {err:?}");
+            assert!(
+                !matches!(&err, ApiError::Api { .. }),
+                "never a per-request status the caller could read as its own: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poke_refused_for_the_account_is_not_charged() {
+        // § Poke a User: "A rejected poke (400/403/404) doesn't count against
+        // it". An account refusal is a 403 too, only typed apart, and the
+        // reader who signs in again to keep the account must not find poking
+        // locked for an hour the server never charged.
+        let refused = response(
+            "403 Forbidden",
+            &[],
+            r#"{"error":{"code":"FORBIDDEN","message":"Account is scheduled for deletion. Sign in again to keep it."}}"#,
+        );
+        let c = client_served_by(vec![refused]).await;
+        let err = c.poke_user("bob").await.unwrap_err();
+        assert_eq!(err.account_status(), Some(AccountStatus::DeletionPending));
+        assert_eq!(
+            c.time_until_writable(EndpointKey::UsersPoke),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn an_account_403_leaves_the_per_action_error_type() {
+        let err = parse_error_body(
+            StatusCode::FORBIDDEN,
+            br#"{"error":{"code":"FORBIDDEN","message":"Account is deleted"}}"#,
+        );
+        assert_eq!(err.account_status(), Some(AccountStatus::Deleted));
+
+        // An ordinary refusal stays one.
+        let err = parse_error_body(
+            StatusCode::FORBIDDEN,
+            br#"{"error":{"code":"FORBIDDEN","message":"Not your message"}}"#,
+        );
+        assert!(
+            matches!(
+                err,
+                ApiError::Api {
+                    code: ErrorCode::Forbidden,
+                    status: 403,
+                    ..
+                }
+            ),
+            "{err:?}"
         );
     }
 

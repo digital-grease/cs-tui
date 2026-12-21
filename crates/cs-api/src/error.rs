@@ -39,6 +39,83 @@ impl ErrorCode {
     }
 }
 
+/// Why the server refuses this account outright (v0.9.8 § Login, § Refresh
+/// Token).
+///
+/// These are not refusals of one action. Login, refresh and "every
+/// authenticated endpoint" answer with them, so a client that receives one has
+/// no session left to use, and has to say why rather than reporting the action
+/// the user happened to try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountStatus {
+    /// `403 BANNED`: the account is banned or disabled.
+    Banned,
+    /// `403 FORBIDDEN`, `Account is deleted`.
+    Deleted,
+    /// `403 FORBIDDEN`, `Account is scheduled for deletion. Sign in again to
+    /// keep it.` Signing in during the 30-day grace period cancels the
+    /// deletion, so on any call but login the cure is to sign in again. On
+    /// login itself it means the cancellation failed.
+    DeletionPending,
+}
+
+impl AccountStatus {
+    /// Recognise an account refusal from an error envelope.
+    ///
+    /// `BANNED` is unambiguous. The two deletion states share `FORBIDDEN` with
+    /// every ordinary "not allowed to do that", so they are told apart by the
+    /// documented message. Case and surrounding space are ignored, but both
+    /// are matched from the start of the sentence: a refusal that merely
+    /// mentions somebody else's deletion must not sign the reader out.
+    #[must_use]
+    pub fn classify(code: ErrorCode, message: &str) -> Option<Self> {
+        match code {
+            ErrorCode::Banned => Some(Self::Banned),
+            ErrorCode::Forbidden => {
+                let m = message.trim().to_ascii_lowercase();
+                if m.starts_with("account is scheduled for deletion") {
+                    Some(Self::DeletionPending)
+                } else if m.starts_with("account is deleted")
+                    || m.starts_with("account was deleted")
+                {
+                    Some(Self::Deleted)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// What to tell someone whose session just ended for this reason.
+    #[must_use]
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::Banned => "your account is banned or disabled",
+            Self::Deleted => "this account has been deleted",
+            Self::DeletionPending => {
+                "your account is scheduled for deletion, sign in again to keep it"
+            }
+        }
+    }
+
+    /// What to tell someone whose *login* was refused for this reason.
+    ///
+    /// Differs from [`Self::user_message`] for one state only: a login is what
+    /// cancels a pending deletion, so `DeletionPending` answering a login means
+    /// the cancellation itself failed, and "sign in again" is not advice the
+    /// login screen can usefully repeat.
+    #[must_use]
+    pub fn login_message(self) -> &'static str {
+        match self {
+            Self::DeletionPending => {
+                "your account is scheduled for deletion and signing in couldn't cancel it, try again or sign in on the website"
+            }
+            other => other.user_message(),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("api {code:?} ({status}): {message}")]
@@ -46,6 +123,17 @@ pub enum ApiError {
         code: ErrorCode,
         message: String,
         status: u16,
+    },
+
+    /// The server refused the account itself, not the request (see
+    /// [`AccountStatus`]). Kept out of [`ApiError::Api`] on purpose: callers
+    /// read a `403 FORBIDDEN` there as "not allowed to do *this*", and
+    /// reporting "that isn't your message" to someone whose account was just
+    /// deleted would be both wrong and the only thing they were told.
+    #[error("account {status:?}: {message}")]
+    Account {
+        status: AccountStatus,
+        message: String,
     },
 
     #[error("rate limited; retry after {retry_after_secs}s")]
@@ -78,6 +166,16 @@ impl ApiError {
                     ..
                 }
         )
+    }
+
+    /// The account refusal this error carries, if it is one. See
+    /// [`AccountStatus`].
+    #[must_use]
+    pub fn account_status(&self) -> Option<AccountStatus> {
+        match self {
+            Self::Account { status, .. } => Some(*status),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -146,6 +244,7 @@ impl ApiError {
                 }
                 ErrorCode::Unknown => server_or(message, "something went wrong"),
             },
+            Self::Account { status, .. } => status.user_message().to_string(),
             Self::RateLimited { retry_after_secs } => {
                 format!("rate limited — retry after {retry_after_secs}s")
             }
@@ -206,6 +305,92 @@ mod tests {
         .user_message();
         assert!(msg.contains("verify your email"), "got {msg:?}");
         assert!(msg.contains("resend"), "got {msg:?}");
+    }
+
+    #[test]
+    fn account_refusals_are_classified_from_the_documented_envelopes() {
+        // v0.9.8 § Login lists exactly these three.
+        assert_eq!(
+            AccountStatus::classify(ErrorCode::Banned, "Account banned"),
+            Some(AccountStatus::Banned)
+        );
+        assert_eq!(
+            AccountStatus::classify(ErrorCode::Forbidden, "Account is deleted"),
+            Some(AccountStatus::Deleted)
+        );
+        assert_eq!(
+            AccountStatus::classify(
+                ErrorCode::Forbidden,
+                "Account is scheduled for deletion. Sign in again to keep it."
+            ),
+            Some(AccountStatus::DeletionPending)
+        );
+        // Loose on case and punctuation, so a reworded sentence still reads as
+        // an account refusal.
+        assert_eq!(
+            AccountStatus::classify(ErrorCode::Forbidden, "  account is deleted.  "),
+            Some(AccountStatus::Deleted)
+        );
+    }
+
+    #[test]
+    fn an_ordinary_forbidden_is_not_an_account_refusal() {
+        for message in [
+            "Not allowed",
+            "You can only delete your own messages",
+            "",
+            "Replies are disabled for this entry",
+        ] {
+            assert_eq!(
+                AccountStatus::classify(ErrorCode::Forbidden, message),
+                None,
+                "{message:?}"
+            );
+        }
+        // The deletion wording under another code is not one either.
+        assert_eq!(
+            AccountStatus::classify(ErrorCode::NotFound, "Account is deleted"),
+            None
+        );
+    }
+
+    #[test]
+    fn another_accounts_deletion_is_not_the_readers_own() {
+        // Both messages are matched as the sentence they are, from the start,
+        // so a 403 that merely mentions somebody else's deletion (say, from
+        // starting a C-Mail with them) does not sign the reader out.
+        for message in [
+            "That user's account is scheduled for deletion",
+            "The recipient's account is deleted",
+        ] {
+            assert_eq!(
+                AccountStatus::classify(ErrorCode::Forbidden, message),
+                None,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_errors_explain_themselves() {
+        let e = ApiError::Account {
+            status: AccountStatus::Banned,
+            message: "Account banned".into(),
+        };
+        assert_eq!(e.account_status(), Some(AccountStatus::Banned));
+        assert!(e.user_message().contains("banned"));
+        assert!(!e.is_unauthorized());
+
+        // Mid-session, the cure for a pending deletion is to sign in again; on
+        // the login screen, that is what just failed.
+        let pending = AccountStatus::DeletionPending;
+        assert!(pending.user_message().contains("sign in again"));
+        assert!(!pending.login_message().contains("sign in again"));
+        assert!(pending.login_message().contains("website"));
+        assert_eq!(
+            AccountStatus::Deleted.login_message(),
+            AccountStatus::Deleted.user_message()
+        );
     }
 
     #[test]

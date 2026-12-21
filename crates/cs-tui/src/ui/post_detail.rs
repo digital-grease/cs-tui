@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use cs_api::{Entry, EntryEdit, Reply};
+use cs_api::{Attendance, Attendee, Entry, EntryEdit, Patch, Reply, EVENTS_TOPIC};
 use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -106,7 +106,33 @@ pub enum PostDetailIntent {
         reply_id: String,
         reason: Option<String>,
     },
+    /// Attend the post's event (`a`, v0.9.8 § Attend), or stop attending it.
+    SetAttending {
+        post_id: String,
+        attend: bool,
+    },
+    /// Load a page of the event's attendees (`A`, v0.9.8 § List Attendees).
+    /// `cursor` is `None` for the first page.
+    LoadAttendees {
+        post_id: String,
+        cursor: Option<String>,
+    },
     None,
+}
+
+/// The event's attendee list as far as it has been loaded (`A`).
+#[derive(Debug, Default)]
+pub struct AttendeeList {
+    pub items: Vec<Attendee>,
+    /// Where the next page starts; `None` once everyone is loaded.
+    pub cursor: Option<String>,
+    /// A page is in flight.
+    pub loading: bool,
+    /// At least one page has arrived.
+    pub loaded: bool,
+    /// The list is on screen.
+    pub shown: bool,
+    pub error: Option<String>,
 }
 
 /// What an open flag-reason prompt reports. Captured when `F` is pressed, so
@@ -176,6 +202,16 @@ pub struct PostDetailScreen {
     /// `thread_reply` notifications). `None` until the background status fetch
     /// resolves; set optimistically on `w` and reconciled by the toggle result.
     pub watching: Option<bool>,
+    /// The reader's attendance at the post's event (v0.9.8 § Attendance
+    /// Status): `None` until the status fetch answers, and always `None` for a
+    /// post without an event.
+    pub attendance: Option<Attendance>,
+    /// An attend or stop-attending request is in flight, so `a` waits.
+    pub attend_pending: bool,
+    /// Why the last attendance call failed, shown in the event block.
+    pub attendance_error: Option<String>,
+    /// The attendee list `A` opens.
+    pub attendees: AttendeeList,
     /// Currently selected reply (index into `replies`), driven by `J`/`K`. `None`
     /// means the post itself is the focus. Selecting a reply lets `b` bookmark it.
     pub selected_reply: Option<usize>,
@@ -231,6 +267,10 @@ impl PostDetailScreen {
             max_scroll: Cell::new(0),
             highlight_reply_id: None,
             watching: None,
+            attendance: None,
+            attend_pending: false,
+            attendance_error: None,
+            attendees: AttendeeList::default(),
             selected_reply: None,
             reply_starts: RefCell::new(Vec::new()),
             reply_anchors: RefCell::new(Vec::new()),
@@ -285,6 +325,203 @@ impl PostDetailScreen {
         self.watching = Some(watching);
     }
 
+    /// Fold in an attendance status, from the fetch on open or from an attend
+    /// or stop-attending call (all three answer with the same shape).
+    ///
+    /// A change in whether the reader is going changes the attendee list too,
+    /// so a list that was loaded is dropped and, if it is on screen, the caller
+    /// is told to fetch it again (`true`).
+    pub fn apply_attendance(&mut self, result: Result<Attendance, String>) -> bool {
+        self.attend_pending = false;
+        match result {
+            Ok(status) => {
+                let changed = self
+                    .attendance
+                    .as_ref()
+                    .is_some_and(|a| a.attending != status.attending);
+                self.attendance = Some(status);
+                self.attendance_error = None;
+                if changed && self.attendees.loaded {
+                    let shown = self.attendees.shown;
+                    self.attendees = AttendeeList {
+                        shown,
+                        loading: shown,
+                        ..AttendeeList::default()
+                    };
+                    return shown;
+                }
+                false
+            }
+            Err(msg) => {
+                self.attendance_error = Some(msg);
+                false
+            }
+        }
+    }
+
+    /// Fold in a page of attendees. `more` says whether it continues the list
+    /// or starts it.
+    pub fn apply_attendees(
+        &mut self,
+        result: Result<(Vec<Attendee>, Option<String>), String>,
+        more: bool,
+    ) {
+        let list = &mut self.attendees;
+        list.loading = false;
+        match result {
+            Ok((items, cursor)) => {
+                if more {
+                    list.items.extend(items);
+                } else {
+                    list.items = items;
+                }
+                list.cursor = cursor;
+                list.loaded = true;
+                list.error = None;
+            }
+            Err(msg) => list.error = Some(msg),
+        }
+    }
+
+    /// The post's event when the reader may see it: there is one, and no
+    /// content warning is holding it back.
+    fn visible_event(&self) -> Option<&cs_api::Event> {
+        self.entry
+            .event
+            .as_ref()
+            .filter(|_| self.masking_cw().is_none())
+    }
+
+    /// `a`: attend, or stop attending. Stopping is always allowed (§ Stop
+    /// Attending); attending is refused locally only once the server has said
+    /// attendance is closed, since that answer is a certain `409`.
+    fn attend_key(&mut self) -> PostDetailIntent {
+        if self.entry.event.is_none() {
+            return PostDetailIntent::None;
+        }
+        if self.visible_event().is_none() {
+            return PostDetailIntent::Warn("v shows the post first".to_string());
+        }
+        if self.attend_pending {
+            return PostDetailIntent::None;
+        }
+        let attending = self.attendance.as_ref().is_some_and(|a| a.attending);
+        if !attending && self.attendance.as_ref().is_some_and(|a| !a.open) {
+            return PostDetailIntent::Warn("attendance has closed for this event".to_string());
+        }
+        self.attend_pending = true;
+        PostDetailIntent::SetAttending {
+            post_id: self.entry.post_id.clone(),
+            attend: !attending,
+        }
+    }
+
+    /// `A`: show who is going, then each press loads the next page, and once
+    /// everyone is listed it hides the list again.
+    fn attendees_key(&mut self) -> PostDetailIntent {
+        if self.visible_event().is_none() || self.attendees.loading {
+            return PostDetailIntent::None;
+        }
+        let post_id = self.entry.post_id.clone();
+        let list = &mut self.attendees;
+        if !list.shown {
+            list.shown = true;
+            if list.loaded {
+                return PostDetailIntent::None;
+            }
+            list.loading = true;
+            return PostDetailIntent::LoadAttendees {
+                post_id,
+                cursor: None,
+            };
+        }
+        match list.cursor.clone() {
+            Some(cursor) => {
+                list.loading = true;
+                PostDetailIntent::LoadAttendees {
+                    post_id,
+                    cursor: Some(cursor),
+                }
+            }
+            None => {
+                list.shown = false;
+                PostDetailIntent::None
+            }
+        }
+    }
+
+    /// The event block's lines below the event itself: who is going, whether
+    /// the reader is, and the attendee list when it is open.
+    fn attendance_lines(&self, theme: &Theme) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let status = match &self.attendance {
+            Some(a) => {
+                let mut text = format!("  {} going", a.attendees_count);
+                if a.attending {
+                    text.push_str(" · you're going");
+                }
+                if !a.open {
+                    text.push_str(" · attendance closed");
+                }
+                text
+            }
+            None if self.attendance_error.is_none() => "  checking who's going…".to_string(),
+            None => String::new(),
+        };
+        if !status.is_empty() {
+            let style = if self.attendance.as_ref().is_some_and(|a| a.attending) {
+                theme.success_style()
+            } else {
+                theme.muted_style()
+            };
+            lines.push(Line::from(Span::styled(status, style)));
+        }
+        if let Some(err) = &self.attendance_error {
+            lines.push(Line::from(Span::styled(
+                format!("  {err}"),
+                theme.error_style(),
+            )));
+        }
+        let list = &self.attendees;
+        if list.shown {
+            if list.loading && list.items.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  loading who's going…",
+                    theme.muted_style(),
+                )));
+            } else if list.loaded && list.items.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  nobody yet",
+                    theme.muted_style(),
+                )));
+            } else if !list.items.is_empty() {
+                let names = list
+                    .items
+                    .iter()
+                    .map(|a| format!("@{}", a.username))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = if list.cursor.is_some() {
+                    " … (A for more)"
+                } else {
+                    ""
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  going  ", theme.muted_style()),
+                    Span::styled(names, theme.accent_style()),
+                    Span::styled(more, theme.muted_style()),
+                ]));
+            }
+            if let Some(err) = &list.error {
+                lines.push(Line::from(Span::styled(
+                    format!("  {err}"),
+                    theme.error_style(),
+                )));
+            }
+        }
+        lines
+    }
+
     /// Whether a field on this screen currently owns the keyboard, i.e. the
     /// flag-reason prompt is open. The app consults this before its global
     /// shortcuts so a typed `?`, `i`, `S` or digit lands in the reason instead
@@ -312,7 +549,11 @@ impl PostDetailScreen {
     /// ("`createdAt` never changes"). The stamp is this machine's clock, an
     /// approximation of the server's `editedAt` that drives nothing but the
     /// marker; a later re-fetch replaces it with the real value.
-    pub fn apply_entry_edit(&mut self, edit: &EntryEdit) {
+    ///
+    /// Answers whether the event changed, in which case the attendance shown
+    /// is stale (a moved start can reopen a closed event) and the caller
+    /// should fetch it again.
+    pub fn apply_entry_edit(&mut self, edit: &EntryEdit) -> bool {
         if let Some(content) = &edit.content {
             self.entry.content = content.clone();
         }
@@ -343,7 +584,52 @@ impl PostDetailScreen {
         if let Some(attachments) = &edit.attachments {
             self.entry.attachments = attachments.clone();
         }
+        // The event, and the `events` topic the server keeps in step with it
+        // (v0.9.8 § Events: "An entry with an event carries the topic
+        // `events`; one without an event never does").
+        let refetch = match &edit.event {
+            Patch::Skip => false,
+            Patch::Set(event) => {
+                self.entry.event = Some(event.clone());
+                self.forget_attendance();
+                true
+            }
+            Patch::Clear => {
+                self.entry.event = None;
+                self.forget_attendance();
+                false
+            }
+        };
+        let has_event = self.entry.event.is_some();
+        let tagged = self.entry.topics.iter().any(|t| t == EVENTS_TOPIC);
+        if has_event && !tagged {
+            self.entry.topics.push(EVENTS_TOPIC.to_string());
+        } else if !has_event && tagged {
+            self.entry.topics.retain(|t| t != EVENTS_TOPIC);
+        }
         self.entry.edited_at = Some(OffsetDateTime::now_utc());
+        refetch
+    }
+
+    /// Take a fresh copy of the entry (the re-read after an edit). Answers
+    /// whether it brought an event the screen did not show, so the caller
+    /// should fetch the attendance for it.
+    pub fn replace_entry(&mut self, fresh: Entry) -> bool {
+        let changed = fresh.event != self.entry.event;
+        if changed {
+            self.forget_attendance();
+        }
+        let has_event = fresh.event.is_some();
+        self.entry = fresh;
+        changed && has_event
+    }
+
+    /// Drop what is known about attendance, for an event that changed.
+    fn forget_attendance(&mut self) {
+        self.attendance = None;
+        self.attendance_error = None;
+        self.attend_pending = false;
+        self.attendees = AttendeeList::default();
     }
 
     /// Fold a successful reply edit into the reply with `reply_id`, marking it
@@ -431,8 +717,17 @@ impl PostDetailScreen {
         }
         match key.code {
             KeyCode::Backspace => PostDetailIntent::Back,
+            // v0.9.8 `repliesDisabled`: nobody can reply, the author included,
+            // and "clients should hide their reply action". The key stays bound
+            // so a press says why rather than doing nothing.
+            KeyCode::Char('R' | 'Q') if self.entry.replies_disabled => {
+                PostDetailIntent::Warn("replies are turned off on this post".to_string())
+            }
             KeyCode::Char('R') => PostDetailIntent::Reply,
             KeyCode::Char('Q') => PostDetailIntent::QuoteReply,
+            // v0.9.8 § Events: attend, and see who else is.
+            KeyCode::Char('a') => self.attend_key(),
+            KeyCode::Char('A') => self.attendees_key(),
             // J/K move a reply selection (capitalized so j/k still scroll),
             // and the arrows do the same once the reader has scrolled down to
             // the replies: someone reading a thread reaches for the arrow keys,
@@ -1000,6 +1295,29 @@ impl PostDetailScreen {
         } else {
             " · w watch"
         };
+        let reply_hint = if self.entry.replies_disabled {
+            "replies off"
+        } else {
+            "R reply · Q quote"
+        };
+        let event_hint = if self.visible_event().is_some() {
+            let attend = if self.attendance.as_ref().is_some_and(|a| a.attending) {
+                " · a not going"
+            } else {
+                " · a attend"
+            };
+            let list = &self.attendees;
+            let who = if !list.shown {
+                " · A who's going"
+            } else if list.cursor.is_some() {
+                " · A more"
+            } else {
+                " · A hide list"
+            };
+            format!("{attend}{who}")
+        } else {
+            String::new()
+        };
         // A soft hint, never a gate: it says when the focused item is certainly
         // past the server's 5-minute edit window, but the key stays on offer and
         // a missing `created_at` reads as "still open".
@@ -1024,12 +1342,12 @@ impl PostDetailScreen {
             format!("error: {msg} · esc back · r retry")
         } else if self.next_replies_cursor.is_some() {
             format!(
-                "{} replies · scroll down for more · esc back · J/K or ↑↓ select reply · R reply · Q quote · b bookmark{cw_hint}{open_hint}{watch_hint}{edit_hint} · F flag · d delete · r refresh",
+                "{} replies · scroll down for more · esc back · J/K or ↑↓ select reply · {reply_hint} · b bookmark{event_hint}{cw_hint}{open_hint}{watch_hint}{edit_hint} · F flag · d delete · r refresh",
                 self.replies.len()
             )
         } else {
             format!(
-                "{} replies · end · esc back · J/K or ↑↓ select reply · R reply · Q quote · b bookmark{cw_hint}{open_hint}{watch_hint}{edit_hint} · F flag · d delete · r refresh",
+                "{} replies · end · esc back · J/K or ↑↓ select reply · {reply_hint} · b bookmark{event_hint}{cw_hint}{open_hint}{watch_hint}{edit_hint} · F flag · d delete · r refresh",
                 self.replies.len()
             )
         };
@@ -1088,9 +1406,14 @@ impl PostDetailScreen {
         ]));
         lines.push(Line::from(Span::styled(
             format!(
-                "{} replies · {} bookmarks{}{}",
+                "{} replies · {} bookmarks{}{}{}",
                 self.entry.replies_count,
                 self.entry.bookmarks_count,
+                if self.entry.replies_disabled {
+                    " · replies off"
+                } else {
+                    ""
+                },
                 if self.entry.is_nsfw { " · NSFW" } else { "" },
                 if self.watching == Some(true) {
                     " · ★ watching"
@@ -1120,6 +1443,22 @@ impl PostDetailScreen {
                     format!("CW: {cw} · v to hide"),
                     theme.muted_style(),
                 )));
+                lines.push(Line::from(""));
+            }
+
+            // v0.9.8 § Events: the event leads the body, since when and where
+            // are what a reader opens an event post to find out. Behind a
+            // content warning it is masked with everything else.
+            if let Some(event) = self.visible_event() {
+                let rt = crate::config::get();
+                let reader = rt.tz_configured.then_some(rt.tz_offset);
+                lines.extend(super::event::detail_lines(
+                    event,
+                    OffsetDateTime::now_utc(),
+                    reader,
+                    theme,
+                ));
+                lines.extend(self.attendance_lines(theme));
                 lines.push(Line::from(""));
             }
 
@@ -1722,6 +2061,242 @@ mod tests {
             lines.contains("https://www.youtube.com/watch?v=abc"),
             "the jukebox link must be retained in the post body: {lines:?}"
         );
+    }
+
+    // ---- events and replies-off (v0.9.8) -----------------------------------
+
+    fn event_entry() -> Entry {
+        let mut e = entry("p1");
+        e.topics.push(EVENTS_TOPIC.into());
+        e.event = Some(cs_api::Event {
+            title: "Listening party".into(),
+            location: Some("cIRC #music".into()),
+            link: Some("https://example.com/party".into()),
+            start_at: OffsetDateTime::now_utc() + time::Duration::days(3),
+            end_at: None,
+            utc_offset_minutes: 0,
+        });
+        e
+    }
+
+    fn status(attending: bool, open: bool, count: u32) -> Attendance {
+        Attendance {
+            post_id: "p1".into(),
+            attending,
+            attendees_count: count,
+            open,
+        }
+    }
+
+    #[test]
+    fn an_event_leads_the_body() {
+        let s = PostDetailScreen::new(event_entry());
+        let body = body_text(&s);
+        let event = body
+            .iter()
+            .position(|l| l.contains("◆ event  Listening party"));
+        let text = body.iter().position(|l| l.contains("hello"));
+        assert!(event.is_some() && event < text, "{body:?}");
+        assert!(body.iter().any(|l| l.contains("where  cIRC #music")));
+        assert!(body.iter().any(|l| l.contains("checking who's going")));
+    }
+
+    #[test]
+    fn a_content_warning_masks_the_event_and_its_keys() {
+        let mut e = event_entry();
+        e.content_warning = Some("spoilers".into());
+        let mut s = PostDetailScreen::new(e);
+        assert!(!body_text(&s).iter().any(|l| l.contains("Listening party")));
+        assert!(matches!(
+            s.handle_key(key(KeyCode::Char('a'))),
+            PostDetailIntent::Warn(_)
+        ));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('A'))),
+            PostDetailIntent::None
+        );
+        s.handle_key(key(KeyCode::Char('v')));
+        assert!(body_text(&s).iter().any(|l| l.contains("Listening party")));
+    }
+
+    #[test]
+    fn a_attends_and_then_stops_attending() {
+        let mut s = PostDetailScreen::new(event_entry());
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('a'))),
+            PostDetailIntent::SetAttending {
+                post_id: "p1".into(),
+                attend: true
+            }
+        );
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('a'))),
+            PostDetailIntent::None,
+            "one request at a time"
+        );
+        s.apply_attendance(Ok(status(true, true, 4)));
+        assert!(body_text(&s)
+            .iter()
+            .any(|l| l.contains("4 going · you're going")));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('a'))),
+            PostDetailIntent::SetAttending {
+                post_id: "p1".into(),
+                attend: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_closed_event_can_be_left_but_not_joined() {
+        let mut s = PostDetailScreen::new(event_entry());
+        s.apply_attendance(Ok(status(false, false, 9)));
+        assert!(matches!(
+            s.handle_key(key(KeyCode::Char('a'))),
+            PostDetailIntent::Warn(m) if m.contains("closed")
+        ));
+        s.apply_attendance(Ok(status(true, false, 9)));
+        assert!(matches!(
+            s.handle_key(key(KeyCode::Char('a'))),
+            PostDetailIntent::SetAttending { attend: false, .. }
+        ));
+    }
+
+    #[test]
+    fn a_post_without_an_event_ignores_the_event_keys() {
+        let mut s = PostDetailScreen::new(entry("p1"));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('a'))),
+            PostDetailIntent::None
+        );
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('A'))),
+            PostDetailIntent::None
+        );
+        assert!(!body_text(&s).iter().any(|l| l.contains("going")));
+    }
+
+    #[test]
+    fn capital_a_shows_pages_and_hides_the_attendees() {
+        let mut s = PostDetailScreen::new(event_entry());
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('A'))),
+            PostDetailIntent::LoadAttendees {
+                post_id: "p1".into(),
+                cursor: None
+            }
+        );
+        let who = |name: &str| Attendee {
+            user_id: name.into(),
+            username: name.into(),
+            created_at: None,
+        };
+        s.apply_attendees(
+            Ok((vec![who("bob"), who("carol")], Some("carol".into()))),
+            false,
+        );
+        assert!(body_text(&s)
+            .iter()
+            .any(|l| l.contains("going  @bob, @carol … (A for more)")));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('A'))),
+            PostDetailIntent::LoadAttendees {
+                post_id: "p1".into(),
+                cursor: Some("carol".into())
+            }
+        );
+        s.apply_attendees(Ok((vec![who("dave")], None)), true);
+        assert!(body_text(&s)
+            .iter()
+            .any(|l| l.contains("@bob, @carol, @dave")));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('A'))),
+            PostDetailIntent::None
+        );
+        assert!(!body_text(&s).iter().any(|l| l.contains("@dave")), "hidden");
+        // Shown again from what is already loaded, with no refetch.
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('A'))),
+            PostDetailIntent::None
+        );
+        assert!(body_text(&s).iter().any(|l| l.contains("@dave")));
+    }
+
+    #[test]
+    fn going_or_leaving_reloads_a_list_on_screen() {
+        let mut s = PostDetailScreen::new(event_entry());
+        s.apply_attendance(Ok(status(false, true, 1)));
+        s.handle_key(key(KeyCode::Char('A')));
+        s.apply_attendees(Ok((vec![], None)), false);
+        assert!(body_text(&s).iter().any(|l| l.contains("nobody yet")));
+        assert!(
+            s.apply_attendance(Ok(status(true, true, 2))),
+            "the list is stale once the reader joins it"
+        );
+        assert!(s.attendees.loading && s.attendees.shown);
+    }
+
+    #[test]
+    fn a_changed_event_asks_for_attendance_again() {
+        let mut s = PostDetailScreen::new(event_entry());
+        s.apply_attendance(Ok(status(false, false, 3)));
+        let mut moved = event_entry().event.unwrap();
+        moved.start_at += time::Duration::days(1);
+        assert!(s.apply_entry_edit(&EntryEdit {
+            event: Patch::Set(moved),
+            ..Default::default()
+        }));
+        assert!(s.attendance.is_none(), "closed may no longer be true");
+        assert!(!s.apply_entry_edit(&EntryEdit {
+            content: Some("x".into()),
+            ..Default::default()
+        }));
+
+        // A re-read that brings an event the screen did not have asks too.
+        let mut plain = PostDetailScreen::new(entry("p1"));
+        let with_event = event_entry();
+        assert!(plain.replace_entry(with_event.clone()));
+        assert!(!plain.replace_entry(with_event), "the same event again");
+    }
+
+    #[test]
+    fn replies_off_hides_reply_and_quote() {
+        let mut e = entry("p1");
+        e.replies_disabled = true;
+        let mut s = PostDetailScreen::new(e);
+        for c in ['R', 'Q'] {
+            assert!(matches!(
+                s.handle_key(key(KeyCode::Char(c))),
+                PostDetailIntent::Warn(m) if m.contains("turned off")
+            ));
+        }
+        assert!(body_text(&s).iter().any(|l| l.contains("replies off")));
+    }
+
+    #[test]
+    fn an_edit_keeps_the_event_and_its_topic_in_step() {
+        let mut s = PostDetailScreen::new(event_entry());
+        s.apply_entry_edit(&EntryEdit {
+            event: Patch::Clear,
+            ..Default::default()
+        });
+        assert!(s.entry.event.is_none());
+        assert!(!s.entry.topics.iter().any(|t| t == EVENTS_TOPIC));
+
+        let event = event_entry().event.unwrap();
+        s.apply_entry_edit(&EntryEdit {
+            event: Patch::Set(event.clone()),
+            ..Default::default()
+        });
+        assert_eq!(s.entry.event, Some(event));
+        assert!(s.entry.topics.iter().any(|t| t == EVENTS_TOPIC));
+
+        // A topics-only edit never carries `events`, and must not lose it.
+        s.apply_entry_edit(&EntryEdit {
+            topics: Some(vec!["art".into()]),
+            ..Default::default()
+        });
+        assert_eq!(s.entry.topics, vec!["art", EVENTS_TOPIC]);
     }
 
     fn warned_entry() -> Entry {

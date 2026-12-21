@@ -12,6 +12,7 @@ pub mod composer;
 pub mod cw;
 pub mod edit_profile;
 pub mod editor;
+pub mod event;
 pub mod feed;
 pub mod flag;
 pub mod guild_detail;

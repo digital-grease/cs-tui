@@ -1,6 +1,12 @@
 //! Compose screen — entry or reply, with $EDITOR for body content and an
 //! inline confirmation step.
 //!
+//! An entry or guild thread may carry one event (v0.9.8 § Events), typed as a
+//! title plus start, end, where and link fields that appear once the title is
+//! filled in. Times are `YYYY-MM-DD HH:MM` with an optional UTC offset; see
+//! [`super::event::parse_event_time`]. A new entry can also turn replies off,
+//! which is fixed once published.
+//!
 //! Entries and replies may carry one jukebox track (v0.8.10 § Create Entry,
 //! § Create Reply). It is typed as one `url | artist | title | genre` line
 //! rather than four fields, which is the shape the `/song` command already uses
@@ -19,13 +25,15 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use cs_api::{
-    Attachment, Entry, EntryEdit, Reply, TitleEdit, MAX_AUDIO_ARTIST_LEN, MAX_AUDIO_GENRE_LEN,
-    MAX_AUDIO_TITLE_LEN, MAX_CONTENT_WARNING_LEN,
+    without_events_topic, Attachment, Entry, EntryEdit, Event, NewEntry, Patch, Reply, TitleEdit,
+    MAX_AUDIO_ARTIST_LEN, MAX_AUDIO_GENRE_LEN, MAX_AUDIO_TITLE_LEN, MAX_CONTENT_WARNING_LEN,
+    MAX_EVENT_LOCATION_LEN, MAX_EVENT_TITLE_LEN,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
+use time::{OffsetDateTime, UtcOffset};
 
 use super::theme::Theme;
 
@@ -42,7 +50,9 @@ pub struct EntrySnapshot {
     pub content: String,
     /// Title as published. `None` means the entry has no title.
     pub title: Option<String>,
-    /// Topic list as published. An edit replaces this list wholesale.
+    /// Topic list as published, minus the server-managed `events` topic
+    /// (v0.9.8), which is not the author's to edit. An edit replaces this list
+    /// wholesale.
     pub topics: Vec<String>,
     /// Whether the entry is readable without logging in.
     pub is_public: bool,
@@ -57,6 +67,11 @@ pub struct EntrySnapshot {
     /// (§ Edit Entry), so the patch needs to know what was there to tell
     /// "unchanged" from "cleared".
     pub attachments: Vec<Attachment>,
+    /// The entry's event as published (v0.9.8). The edit sends `event` only
+    /// when what the fields describe differs from this.
+    pub event: Option<Event>,
+    /// Replies are off. Fixed once published, so shown and never sent.
+    pub replies_disabled: bool,
 }
 
 impl EntrySnapshot {
@@ -65,12 +80,14 @@ impl EntrySnapshot {
         Self {
             content: entry.content.clone(),
             title: entry.title.clone(),
-            topics: entry.topics.clone(),
+            topics: without_events_topic(&entry.topics),
             is_public: entry.is_public,
             is_nsfw: entry.is_nsfw,
             content_warning: entry.cw().map(str::to_string),
             slug: entry.slug.clone(),
             attachments: entry.attachments.clone(),
+            event: entry.event.clone(),
+            replies_disabled: entry.replies_disabled,
         }
     }
 
@@ -142,7 +159,8 @@ pub enum ComposeKind {
     /// [`ComposeScreen::new`], prefills the fields and diffs against them.
     EditEntry {
         post_id: String,
-        original: EntrySnapshot,
+        /// Boxed: with its event (v0.9.8) the snapshot dwarfs every other kind.
+        original: Box<EntrySnapshot>,
     },
     /// Editing a reply that is already posted (v0.8.4 § Edit Reply). Content is
     /// the only editable field there, and it is required.
@@ -159,7 +177,7 @@ impl ComposeKind {
     pub fn edit_entry(entry: &Entry) -> Self {
         Self::EditEntry {
             post_id: entry.post_id.clone(),
-            original: EntrySnapshot::from_entry(entry),
+            original: Box::new(EntrySnapshot::from_entry(entry)),
         }
     }
 
@@ -193,6 +211,23 @@ impl ComposeKind {
     /// top-level entries only, the same set that carries the NSFW flag.
     fn has_content_warning(&self) -> bool {
         self.has_visibility_toggles()
+    }
+
+    /// An event (v0.9.8 § Events) goes on entries, entry edits and guild
+    /// threads: § Create Entry, § Edit Entry and § Create Guild Thread all
+    /// take `event`. Not replies, and not notes, which are not posts.
+    fn has_event(&self) -> bool {
+        matches!(
+            self,
+            Self::NewEntry | Self::EditEntry { .. } | Self::GuildThread { .. }
+        )
+    }
+
+    /// Turning replies off (v0.9.8 `repliesDisabled`) is a create-time choice
+    /// on an entry: it is fixed once published, and § Create Guild Thread does
+    /// not take it.
+    fn has_replies_toggle(&self) -> bool {
+        matches!(self, Self::NewEntry)
     }
 
     /// Titles are valid on top-level entries, guild threads, and entry edits.
@@ -235,14 +270,25 @@ impl ComposeKind {
                 ConfirmField::Topics,
                 ConfirmField::Track,
                 ConfirmField::Warning,
+                ConfirmField::EventTitle,
+                ConfirmField::EventStart,
+                ConfirmField::EventEnd,
+                ConfirmField::EventWhere,
+                ConfirmField::EventLink,
                 ConfirmField::Public,
                 ConfirmField::Nsfw,
+                ConfirmField::NoReplies,
             ],
             Self::NewNote | Self::UpdateNote { .. } => &[ConfirmField::Topics],
             Self::GuildThread { .. } => &[
                 ConfirmField::Title,
                 ConfirmField::Slug,
                 ConfirmField::Topics,
+                ConfirmField::EventTitle,
+                ConfirmField::EventStart,
+                ConfirmField::EventEnd,
+                ConfirmField::EventWhere,
+                ConfirmField::EventLink,
             ],
             // No Slug: an edit cannot change it (§ Edit Entry). The track is
             // offered only while the entry carries nothing this screen cannot
@@ -252,6 +298,11 @@ impl ComposeKind {
                 ConfirmField::Topics,
                 ConfirmField::Track,
                 ConfirmField::Warning,
+                ConfirmField::EventTitle,
+                ConfirmField::EventStart,
+                ConfirmField::EventEnd,
+                ConfirmField::EventWhere,
+                ConfirmField::EventLink,
                 ConfirmField::Public,
                 ConfirmField::Nsfw,
             ],
@@ -259,6 +310,11 @@ impl ComposeKind {
                 ConfirmField::Title,
                 ConfirmField::Topics,
                 ConfirmField::Warning,
+                ConfirmField::EventTitle,
+                ConfirmField::EventStart,
+                ConfirmField::EventEnd,
+                ConfirmField::EventWhere,
+                ConfirmField::EventLink,
                 ConfirmField::Public,
                 ConfirmField::Nsfw,
             ],
@@ -337,8 +393,31 @@ pub enum ConfirmField {
     Track,
     /// The entry's content warning (v0.9.0 § Create Entry).
     Warning,
+    /// The event's title (v0.9.8 § Events). Blank means no event, and the
+    /// four fields below are only offered once it is filled in.
+    EventTitle,
+    /// When the event starts, `YYYY-MM-DD HH:MM [offset]`.
+    EventStart,
+    /// When it ends: the same form, or a bare `HH:MM`. Optional.
+    EventEnd,
+    /// Where it happens, free text. Optional.
+    EventWhere,
+    /// An `https://` link for it. Optional.
+    EventLink,
     Public,
     Nsfw,
+    /// Turn replies off (v0.9.8 `repliesDisabled`). New entries only.
+    NoReplies,
+}
+
+impl ConfirmField {
+    /// The event fields that only exist once the event has a title.
+    fn is_event_detail(self) -> bool {
+        matches!(
+            self,
+            Self::EventStart | Self::EventEnd | Self::EventWhere | Self::EventLink
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,8 +443,26 @@ pub struct ComposeScreen {
     /// The content warning readers see before the entry. Blank means none; on
     /// an edit, blank where there was one removes it.
     pub warning_input: String,
+    /// The event's title. Blank means no event; on an edit, blank where there
+    /// was one removes it.
+    pub event_title_input: String,
+    /// The event's start, as typed.
+    pub event_start_input: String,
+    /// The event's end, as typed. Blank means none.
+    pub event_end_input: String,
+    /// The event's location. Blank means none.
+    pub event_where_input: String,
+    /// The event's link. Blank means none.
+    pub event_link_input: String,
     pub is_public: bool,
     pub is_nsfw: bool,
+    /// Nobody may reply (v0.9.8). New entries only; fixed once published.
+    pub replies_disabled: bool,
+    /// The event fields as an edit prefilled them, so an event the user did
+    /// not touch is neither re-checked nor re-sent. What the server stored may
+    /// not pass this client's checks (an underway start, a link it would not
+    /// accept) and must not lock every other field of the edit out.
+    event_prefill: Option<EventInputs>,
     pub focused: ConfirmField,
     pub submitting: bool,
     pub error: Option<String>,
@@ -407,6 +504,11 @@ impl ComposeScreen {
                     false,
                 ),
             };
+        let event_prefill = kind
+            .entry_original()
+            .and_then(|original| original.event.as_ref())
+            .map(EventInputs::from_event);
+        let event = event_prefill.clone().unwrap_or_default();
         Self {
             kind,
             content,
@@ -415,8 +517,15 @@ impl ComposeScreen {
             topics_input,
             track_input,
             warning_input,
+            event_title_input: event.title,
+            event_start_input: event.start,
+            event_end_input: event.end,
+            event_where_input: event.location,
+            event_link_input: event.link,
             is_public,
             is_nsfw,
+            replies_disabled: false,
+            event_prefill,
             focused,
             submitting: false,
             error: None,
@@ -505,6 +614,11 @@ impl ComposeScreen {
                 | ConfirmField::Topics
                 | ConfirmField::Track
                 | ConfirmField::Warning
+                | ConfirmField::EventTitle
+                | ConfirmField::EventStart
+                | ConfirmField::EventEnd
+                | ConfirmField::EventWhere
+                | ConfirmField::EventLink
         )
     }
 
@@ -516,12 +630,35 @@ impl ComposeScreen {
             ConfirmField::Topics => Some(&mut self.topics_input),
             ConfirmField::Track => Some(&mut self.track_input),
             ConfirmField::Warning => Some(&mut self.warning_input),
-            ConfirmField::Public | ConfirmField::Nsfw => None,
+            ConfirmField::EventTitle => Some(&mut self.event_title_input),
+            ConfirmField::EventStart => Some(&mut self.event_start_input),
+            ConfirmField::EventEnd => Some(&mut self.event_end_input),
+            ConfirmField::EventWhere => Some(&mut self.event_where_input),
+            ConfirmField::EventLink => Some(&mut self.event_link_input),
+            ConfirmField::Public | ConfirmField::Nsfw | ConfirmField::NoReplies => None,
         }
     }
 
+    /// The fields Tab visits right now: the kind's order, less the event
+    /// details while the event has no title. Hiding them until then keeps a
+    /// post without an event from walking through four fields it does not use.
+    fn focus_order(&self) -> Vec<ConfirmField> {
+        let has_event = !self.event_title_input.trim().is_empty();
+        self.kind
+            .focus_order()
+            .iter()
+            .copied()
+            .filter(|f| has_event || !f.is_event_detail())
+            .collect()
+    }
+
+    /// Whether the event detail fields are on screen.
+    fn shows_event_details(&self) -> bool {
+        self.kind.has_event() && !self.event_title_input.trim().is_empty()
+    }
+
     fn cycle_focus(&mut self, backward: bool) {
-        let order = self.kind.focus_order();
+        let order = self.focus_order();
         if order.is_empty() {
             return;
         }
@@ -539,11 +676,21 @@ impl ComposeScreen {
         match self.focused {
             ConfirmField::Public => self.is_public = !self.is_public,
             ConfirmField::Nsfw => self.is_nsfw = !self.is_nsfw,
+            ConfirmField::NoReplies => {
+                if self.kind.has_replies_toggle() {
+                    self.replies_disabled = !self.replies_disabled;
+                }
+            }
             ConfirmField::Title
             | ConfirmField::Slug
             | ConfirmField::Topics
             | ConfirmField::Track
-            | ConfirmField::Warning => {}
+            | ConfirmField::Warning
+            | ConfirmField::EventTitle
+            | ConfirmField::EventStart
+            | ConfirmField::EventEnd
+            | ConfirmField::EventWhere
+            | ConfirmField::EventLink => {}
         }
     }
 
@@ -594,7 +741,7 @@ impl ComposeScreen {
                 }
             }
         }
-        let topics = self.parse_topics();
+        let topics = without_events_topic(&self.parse_topics());
         if topics != original.topics {
             edit.topics = Some(topics);
         }
@@ -633,6 +780,15 @@ impl ComposeScreen {
                 edit.attachments = Some(desired);
             }
         }
+        // The event, compared as what it describes rather than as typed text:
+        // a prefilled start in another offset is the same instant. An
+        // unreadable event is not a removal; `try_submit` refuses it first.
+        edit.event = match (self.event_at(OffsetDateTime::now_utc()), &original.event) {
+            (Ok(None), Some(_)) => Patch::Clear,
+            (Ok(Some(event)), Some(previous)) if event == *previous => Patch::Skip,
+            (Ok(Some(event)), _) => Patch::Set(event),
+            (Ok(None), None) | (Err(_), _) => Patch::Skip,
+        };
         Some(edit)
     }
 
@@ -691,7 +847,9 @@ impl ComposeScreen {
             }
         }
         if self.kind.has_topics() {
-            let parsed = self.parse_topics();
+            // `events` is the server's (v0.9.8) and never sent, so it does not
+            // count against the three.
+            let parsed = without_events_topic(&self.parse_topics());
             if parsed.len() > 3 {
                 self.error = Some("at most 3 topics allowed".into());
                 return ComposeIntent::None;
@@ -716,6 +874,10 @@ impl ComposeScreen {
             return ComposeIntent::None;
         }
         if let Err(msg) = self.parse_track() {
+            self.error = Some(msg);
+            return ComposeIntent::None;
+        }
+        if let Err(msg) = self.event_at(OffsetDateTime::now_utc()) {
             self.error = Some(msg);
             return ComposeIntent::None;
         }
@@ -775,6 +937,126 @@ impl ComposeScreen {
         }
     }
 
+    /// The event the fields describe, checked against § Events, or `None` when
+    /// the title is blank. `now` is for the rule that a new start must be in
+    /// the future, which on an edit applies only when the start changed
+    /// (§ Edit Entry: a past start "is accepted only if it is the entry's
+    /// current one").
+    ///
+    /// Times without an offset take the configured timezone; with none
+    /// configured they are refused, since an event's time goes out to
+    /// everyone and a guess would be wrong for all of them.
+    pub fn event_at(&self, now: OffsetDateTime) -> Result<Option<Event>, String> {
+        let rt = crate::config::get();
+        let default = rt.tz_configured.then_some(rt.tz_offset);
+        self.event_with(now, default)
+    }
+
+    /// [`Self::event_at`] with the default offset passed in, for tests: the
+    /// runtime config is a process global set once.
+    fn event_with(
+        &self,
+        now: OffsetDateTime,
+        default_offset: Option<UtcOffset>,
+    ) -> Result<Option<Event>, String> {
+        if !self.kind.has_event() {
+            return Ok(None);
+        }
+        // An event left as published is the published event, whatever this
+        // client would make of its fields if they were typed in.
+        if self.event_prefill.as_ref() == Some(&self.event_inputs()) {
+            return Ok(self
+                .kind
+                .entry_original()
+                .and_then(|original| original.event.clone()));
+        }
+        let title = self.event_title_input.trim();
+        if title.is_empty() {
+            return Ok(None);
+        }
+        if title.chars().count() > MAX_EVENT_TITLE_LEN {
+            return Err(format!(
+                "event title must be ≤{MAX_EVENT_TITLE_LEN} characters"
+            ));
+        }
+        let start_text = self.event_start_input.trim();
+        if start_text.is_empty() {
+            return Err("an event needs a start: YYYY-MM-DD HH:MM".to_string());
+        }
+        let start = super::event::parse_event_time(start_text, default_offset)
+            .map_err(|e| format!("event start: {e}"))?;
+        let end_text = self.event_end_input.trim();
+        let end = if end_text.is_empty() {
+            None
+        } else {
+            Some(
+                super::event::parse_event_end(end_text, start)
+                    .map_err(|e| format!("event end: {e}"))?,
+            )
+        };
+        let location = Some(self.event_where_input.trim().to_string()).filter(|l| !l.is_empty());
+        if location
+            .as_deref()
+            .is_some_and(|l| l.chars().count() > MAX_EVENT_LOCATION_LEN)
+        {
+            return Err(format!(
+                "event location must be ≤{MAX_EVENT_LOCATION_LEN} characters"
+            ));
+        }
+        let link = Some(self.event_link_input.trim().to_string()).filter(|l| !l.is_empty());
+        let event = Event {
+            title: title.to_string(),
+            location,
+            link,
+            start_at: start,
+            end_at: end,
+            utc_offset_minutes: cs_api::offset_minutes(start.offset()),
+        };
+        // An edit that keeps the published start may keep a past one.
+        let unchanged_start = self
+            .kind
+            .entry_original()
+            .and_then(|o| o.event.as_ref())
+            .is_some_and(|o| o.start_at == event.start_at);
+        let future_rule = (!unchanged_start).then_some(now);
+        cs_api::validate_event(&event, future_rule).map_err(|e| validation_text(&e))?;
+        Ok(Some(event))
+    }
+
+    /// The event fields as they stand, in the shape a prefill is kept in.
+    fn event_inputs(&self) -> EventInputs {
+        EventInputs {
+            title: self.event_title_input.clone(),
+            start: self.event_start_input.clone(),
+            end: self.event_end_input.clone(),
+            location: self.event_where_input.clone(),
+            link: self.event_link_input.clone(),
+        }
+    }
+
+    /// The entry to post for a [`ComposeKind::NewEntry`]: every field this
+    /// screen collects, already validated by `try_submit`.
+    pub fn new_entry_to_send(&self) -> NewEntry {
+        NewEntry {
+            content: self.content.clone(),
+            title: self.title_to_send(),
+            slug: self.slug_to_send(),
+            topics: self.parse_topics(),
+            is_public: self.is_public,
+            is_nsfw: self.is_nsfw,
+            content_warning: self.content_warning_to_send(),
+            attachments: self.attachments_to_send(),
+            replies_disabled: self.kind.has_replies_toggle() && self.replies_disabled,
+            event: self.event_to_send(),
+        }
+    }
+
+    /// The event to post with a new entry or guild thread. `None` for no event,
+    /// and for one `try_submit` would have refused.
+    pub fn event_to_send(&self) -> Option<Event> {
+        self.event_at(OffsetDateTime::now_utc()).ok().flatten()
+    }
+
     pub fn parse_topics(&self) -> Vec<String> {
         self.topics_input
             .split(',')
@@ -788,6 +1070,127 @@ impl ComposeScreen {
         if let Err(msg) = result {
             self.error = Some(msg);
         }
+    }
+
+    /// The event section: the title row, then the four detail rows once there
+    /// is a title. `rows` starts at the title.
+    fn render_event_fields(&self, frame: &mut Frame<'_>, rows: &[Rect], theme: &Theme) {
+        let focused_on = |f: ConfirmField| self.focused == f;
+        let title_focused = focused_on(ConfirmField::EventTitle);
+        if self.event_title_input.is_empty() && !title_focused {
+            let had_event = self
+                .kind
+                .entry_original()
+                .is_some_and(|original| original.event.is_some());
+            let hint = if had_event {
+                "(cleared: the event will be removed and attendees told)"
+            } else {
+                "(optional · type a title to add one)"
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(EVENT_LABELS[0], theme.muted_style()),
+                    Span::styled(hint, theme.muted_style()),
+                ])),
+                rows[0],
+            );
+        } else {
+            self.render_text_field(
+                frame,
+                rows[0],
+                theme,
+                EVENT_LABELS[0],
+                &self.event_title_input,
+                title_focused,
+            );
+        }
+        if !self.shows_event_details() {
+            return;
+        }
+        let details = [
+            (ConfirmField::EventStart, &self.event_start_input),
+            (ConfirmField::EventEnd, &self.event_end_input),
+            (ConfirmField::EventWhere, &self.event_where_input),
+            (ConfirmField::EventLink, &self.event_link_input),
+        ];
+        for (i, (field, value)) in details.into_iter().enumerate() {
+            if let Some(&area) = rows.get(1 + i) {
+                self.render_text_field(
+                    frame,
+                    area,
+                    theme,
+                    EVENT_LABELS[1 + i],
+                    value,
+                    focused_on(field),
+                );
+            }
+        }
+    }
+
+    /// What the status line says while an event field is focused: how to
+    /// write a time, and which offset one without its own gets.
+    fn event_hint(&self) -> Option<String> {
+        let rt = crate::config::get();
+        let zone = if rt.tz_configured {
+            format!(
+                "{} unless you add one",
+                super::event::format_offset(rt.tz_offset)
+            )
+        } else {
+            "add an offset like -05:00 (no timezone in the config)".to_string()
+        };
+        Some(match self.focused {
+            ConfirmField::EventTitle => {
+                "event title · blank = no event · tab for its time and place".to_string()
+            }
+            ConfirmField::EventStart => format!("YYYY-MM-DD HH:MM · {zone}"),
+            ConfirmField::EventEnd => {
+                "optional · HH:MM for the same day, or YYYY-MM-DD HH:MM".to_string()
+            }
+            ConfirmField::EventWhere => "optional · free text, max 100".to_string(),
+            ConfirmField::EventLink => "optional · an https:// link".to_string(),
+            ConfirmField::NoReplies => {
+                "space: nobody can reply, you included · fixed once posted".to_string()
+            }
+            _ => return None,
+        })
+    }
+
+    /// One single-line field: an optional inline label, then the value, with
+    /// the caret window when focused.
+    fn render_text_field(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        theme: &Theme,
+        label: &'static str,
+        value: &str,
+        focused: bool,
+    ) {
+        let label_width = label.chars().count();
+        let mut spans = Vec::new();
+        if !label.is_empty() {
+            let style = if focused {
+                theme.accent_style()
+            } else {
+                theme.muted_style()
+            };
+            spans.push(Span::styled(label, style));
+        }
+        if focused {
+            spans.extend(
+                super::input::windowed_line(
+                    value,
+                    value.chars().count(),
+                    (area.width as usize).saturating_sub(label_width),
+                    theme,
+                )
+                .spans,
+            );
+        } else {
+            spans.push(Span::styled(value.to_string(), theme.base()));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
@@ -821,7 +1224,9 @@ impl ComposeScreen {
             None
         };
         let body_idx = constraints.len();
-        constraints.push(Constraint::Min(3)); // body preview
+        // The preview gives way first on a short terminal: the body is edited
+        // in the editor (Ctrl+E), and every field below it is a thing to fill.
+        constraints.push(Constraint::Min(1)); // body preview
         let topics_label_idx = constraints.len();
         constraints.push(Constraint::Length(1)); // topics label / placeholder
         constraints.push(Constraint::Length(1)); // topics input / spacer
@@ -851,14 +1256,41 @@ impl ComposeScreen {
         } else {
             None
         };
+        // The event: one row for its title, then the four detail rows once the
+        // title is filled in. Labels sit inline here, unlike the fields above,
+        // so a post without an event pays one row for the option.
+        let event_idx = if self.kind.has_event() {
+            let idx = constraints.len();
+            constraints.push(Constraint::Length(1)); // event title
+            if self.shows_event_details() {
+                for _ in 0..4 {
+                    constraints.push(Constraint::Length(1)); // starts/ends/where/link
+                }
+            }
+            Some(idx)
+        } else {
+            None
+        };
         let toggles_idx = constraints.len();
         constraints.push(Constraint::Length(1)); // toggles
         let status_idx = constraints.len();
         constraints.push(Constraint::Length(1)); // status / error
 
+        // With every event field open, a new entry needs 18 rows. An 80 by 24
+        // terminal leaves this screen 22, less a border, so the blank margin
+        // rows go before any field does.
+        let needed: u16 = constraints
+            .iter()
+            .map(|c| match c {
+                Constraint::Length(n) | Constraint::Min(n) => *n,
+                _ => 0,
+            })
+            .sum();
+        let vertical_margin = u16::from(inner.height >= needed + 2);
         let layout = Layout::default()
             .direction(Direction::Vertical)
-            .margin(1)
+            .horizontal_margin(1)
+            .vertical_margin(vertical_margin)
             .constraints(constraints)
             .split(inner);
 
@@ -1056,28 +1488,49 @@ impl ComposeScreen {
             frame.render_widget(Paragraph::new(warning_line), warning_area);
         }
 
+        if let Some(idx) = event_idx {
+            self.render_event_fields(frame, &layout[idx..], theme);
+        }
+
         // Toggles (entries only)
         if self.kind.has_visibility_toggles() {
-            let public_marker = if self.is_public { "[x]" } else { "[ ]" };
-            let nsfw_marker = if self.is_nsfw { "[x]" } else { "[ ]" };
-            let public_style = if self.focused == ConfirmField::Public {
-                theme.accent_style()
-            } else {
-                theme.muted_style()
+            let marker = |on: bool| if on { "[x]" } else { "[ ]" };
+            let style_for = |field: ConfirmField| {
+                if self.focused == field {
+                    theme.accent_style()
+                } else {
+                    theme.muted_style()
+                }
             };
-            let nsfw_style = if self.focused == ConfirmField::Nsfw {
-                theme.accent_style()
-            } else {
-                theme.muted_style()
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{public_marker} public"), public_style),
-                    Span::raw("   "),
-                    Span::styled(format!("{nsfw_marker} NSFW"), nsfw_style),
-                ])),
-                layout[toggles_idx],
-            );
+            let mut spans = vec![
+                Span::styled(
+                    format!("{} public", marker(self.is_public)),
+                    style_for(ConfirmField::Public),
+                ),
+                Span::raw("   "),
+                Span::styled(
+                    format!("{} NSFW", marker(self.is_nsfw)),
+                    style_for(ConfirmField::Nsfw),
+                ),
+            ];
+            if self.kind.has_replies_toggle() {
+                spans.push(Span::raw("   "));
+                spans.push(Span::styled(
+                    format!("{} no replies", marker(self.replies_disabled)),
+                    style_for(ConfirmField::NoReplies),
+                ));
+            } else if self
+                .kind
+                .entry_original()
+                .is_some_and(|original| original.replies_disabled)
+            {
+                spans.push(Span::raw("   "));
+                spans.push(Span::styled(
+                    "replies are off (fixed once posted)",
+                    theme.muted_style(),
+                ));
+            }
+            frame.render_widget(Paragraph::new(Line::from(spans)), layout[toggles_idx]);
         }
 
         // Status / error
@@ -1085,6 +1538,8 @@ impl ComposeScreen {
             Line::from(Span::styled("submitting…", theme.accent_style()))
         } else if let Some(msg) = &self.error {
             Line::from(Span::styled(msg.clone(), theme.error_style()))
+        } else if let Some(hint) = self.event_hint() {
+            Line::from(Span::styled(hint, theme.muted_style()))
         } else {
             Line::from(Span::styled(
                 "tab focus · space toggle · ctrl+e edit body · enter/ctrl+d submit · esc cancel",
@@ -1092,6 +1547,54 @@ impl ComposeScreen {
             ))
         };
         frame.render_widget(Paragraph::new(status), layout[status_idx]);
+    }
+}
+
+/// What a local validation refusal from cs-api says, without the
+/// "configuration problem:" that `user_message` puts in front of a
+/// `Config` error: here it is the form that is wrong, not the config file.
+fn validation_text(e: &cs_api::ApiError) -> String {
+    match e {
+        cs_api::ApiError::Config(message) => message.clone(),
+        other => other.user_message(),
+    }
+}
+
+/// The inline labels of the event rows: title, starts, ends, where, link.
+/// One width, so the values line up.
+const EVENT_LABELS: [&str; 5] = [
+    "event    ",
+    "  starts ",
+    "  ends   ",
+    "  where  ",
+    "  link   ",
+];
+
+/// The event fields of an entry being edited, as the compose screen shows
+/// them: times written back at the author's offset, spelled out, so they read
+/// back as the same instants whatever timezone the editor has configured.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EventInputs {
+    title: String,
+    start: String,
+    end: String,
+    location: String,
+    link: String,
+}
+
+impl EventInputs {
+    fn from_event(event: &Event) -> Self {
+        let offset = event.author_offset();
+        Self {
+            title: event.title.clone(),
+            start: super::event::format_event_input(event.start_at, offset),
+            end: event
+                .end_at
+                .map(|t| super::event::format_event_input(t, offset))
+                .unwrap_or_default(),
+            location: event.location.clone().unwrap_or_default(),
+            link: event.link.clone().unwrap_or_default(),
+        }
     }
 }
 
@@ -1144,7 +1647,7 @@ fn parse_track_line(input: &str) -> Result<Option<Attachment>, String> {
     // The crate owns the rule about what a valid src is; going through it here
     // means the composer and the API layer cannot disagree about it.
     cs_api::validate_write_attachments(std::slice::from_ref(&track))
-        .map_err(|e| e.user_message())?;
+        .map_err(|e| validation_text(&e))?;
     Ok(Some(track))
 }
 
@@ -1396,9 +1899,14 @@ mod tests {
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(s.focused, ConfirmField::Warning, "v0.9.0 § Create Entry");
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(s.focused, ConfirmField::EventTitle, "v0.9.8 § Events");
+        // No event title yet, so its four detail fields are skipped.
+        s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(s.focused, ConfirmField::Public);
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(s.focused, ConfirmField::Nsfw);
+        s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(s.focused, ConfirmField::NoReplies, "v0.9.8 repliesDisabled");
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(s.focused, ConfirmField::Title);
     }
@@ -1520,6 +2028,305 @@ mod tests {
             content: "original reply".into(),
             ..Default::default()
         }
+    }
+
+    // ---- events and replies-off (v0.9.8 § Events, § Create Entry) ----------
+
+    const NOW: OffsetDateTime = time::macros::datetime!(2026-12-20 12:00 UTC);
+
+    fn type_into(s: &mut ComposeScreen, field: ConfirmField, text: &str) {
+        s.focused = field;
+        for c in text.chars() {
+            s.handle_key(key(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+    }
+
+    fn party() -> Event {
+        Event {
+            title: "Listening party".into(),
+            location: Some("cIRC #music".into()),
+            link: None,
+            start_at: time::macros::datetime!(2026-12-24 19:00 +01:00),
+            end_at: Some(time::macros::datetime!(2026-12-24 22:00 +01:00)),
+            utc_offset_minutes: 60,
+        }
+    }
+
+    fn edit_of_party() -> ComposeScreen {
+        let mut entry = published_entry(Some("Old Title"));
+        entry.topics.push(cs_api::EVENTS_TOPIC.into());
+        entry.event = Some(party());
+        ComposeScreen::from_entry(&entry, "original body".into())
+    }
+
+    #[test]
+    fn typing_an_event_title_offers_its_time_and_place() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        type_into(&mut s, ConfirmField::EventTitle, "Listening party");
+        s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(s.focused, ConfirmField::EventStart);
+        for want in [
+            ConfirmField::EventEnd,
+            ConfirmField::EventWhere,
+            ConfirmField::EventLink,
+            ConfirmField::Public,
+        ] {
+            s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
+            assert_eq!(s.focused, want);
+        }
+    }
+
+    #[test]
+    fn a_blank_event_title_is_no_event() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        s.event_start_input = "2026-12-24 19:00 +01:00".into();
+        assert_eq!(s.event_with(NOW, None), Ok(None));
+    }
+
+    #[test]
+    fn the_fields_become_the_documented_event() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        s.event_title_input = " Listening party ".into();
+        s.event_start_input = "2026-12-24 19:00 +01:00".into();
+        s.event_end_input = "22:00".into();
+        s.event_where_input = "cIRC #music".into();
+        assert_eq!(s.event_with(NOW, None), Ok(Some(party())));
+
+        // The configured zone fills in a missing offset, and becomes the
+        // author's offset on the wire.
+        s.event_start_input = "2026-12-24 13:00".into();
+        let e = s
+            .event_with(NOW, Some(UtcOffset::from_hms(-5, 0, 0).unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.utc_offset_minutes, -300);
+        assert_eq!(e.start_at, time::macros::datetime!(2026-12-24 18:00 UTC));
+    }
+
+    #[test]
+    fn an_event_is_refused_with_a_reason_the_form_can_show() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        s.event_title_input = "Party".into();
+        let no_start = s.event_with(NOW, None).unwrap_err();
+        assert!(no_start.contains("needs a start"), "{no_start}");
+
+        s.event_start_input = "2026-12-24 19:00".into();
+        let no_zone = s.event_with(NOW, None).unwrap_err();
+        assert!(no_zone.contains("offset"), "{no_zone}");
+
+        s.event_start_input = "2026-12-01 19:00 +00:00".into();
+        let past = s.event_with(NOW, None).unwrap_err();
+        assert!(past.contains("future"), "{past}");
+
+        s.event_start_input = "2026-12-24 19:00 +00:00".into();
+        s.event_link_input = "http://example.com".into();
+        let link = s.event_with(NOW, None).unwrap_err();
+        assert!(link.contains("https"), "{link}");
+
+        s.event_link_input.clear();
+        s.event_end_input = "nonsense".into();
+        let end = s.event_with(NOW, None).unwrap_err();
+        assert!(end.starts_with("event end"), "{end}");
+    }
+
+    #[test]
+    fn a_new_entry_carries_the_replies_switch_and_its_event() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        s.focused = ConfirmField::NoReplies;
+        s.handle_key(key(KeyCode::Char(' '), KeyModifiers::empty()));
+        assert!(s.replies_disabled);
+        let entry = s.new_entry_to_send();
+        assert!(entry.replies_disabled);
+        assert_eq!(entry.content, "hi");
+    }
+
+    #[test]
+    fn only_a_new_entry_can_turn_replies_off() {
+        let mut thread = ComposeScreen::new(
+            ComposeKind::GuildThread {
+                guild_slug: "g".into(),
+            },
+            "hi".into(),
+        );
+        thread.focused = ConfirmField::NoReplies;
+        thread.handle_key(key(KeyCode::Char(' '), KeyModifiers::empty()));
+        assert!(!thread.new_entry_to_send().replies_disabled);
+        assert!(!thread.focus_order().contains(&ConfirmField::NoReplies));
+    }
+
+    #[test]
+    fn the_events_topic_never_counts_against_the_three() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        s.topics_input = "music, art, film, events".into();
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter, KeyModifiers::empty())),
+            ComposeIntent::Submit,
+            "{:?}",
+            s.error
+        );
+    }
+
+    #[test]
+    fn an_edit_prefills_the_event_and_leaves_it_alone_when_untouched() {
+        let s = edit_of_party();
+        assert_eq!(s.event_title_input, "Listening party");
+        assert_eq!(s.event_start_input, "2026-12-24 19:00 +01:00");
+        assert_eq!(s.event_end_input, "2026-12-24 22:00 +01:00");
+        assert_eq!(
+            s.topics_input, "music, linux",
+            "the server's topic stays out"
+        );
+        let edit = s.entry_edit().unwrap();
+        assert!(edit.event.is_skip(), "{edit:?}");
+        assert_eq!(edit.topics, None, "events is not the author's to drop");
+    }
+
+    #[test]
+    fn clearing_the_event_title_removes_the_event() {
+        let mut s = edit_of_party();
+        s.event_title_input.clear();
+        assert_eq!(s.entry_edit().unwrap().event, Patch::Clear);
+    }
+
+    #[test]
+    fn changing_the_event_sends_the_whole_new_one() {
+        let mut s = edit_of_party();
+        s.event_where_input = "cIRC #lobby".into();
+        match s.entry_edit().unwrap().event {
+            Patch::Set(e) => {
+                assert_eq!(e.location.as_deref(), Some("cIRC #lobby"));
+                assert_eq!(e.start_at, party().start_at);
+            }
+            other => panic!("expected Set, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_underway_event_can_still_be_edited_if_its_start_stays() {
+        let mut s = edit_of_party();
+        s.event_where_input = "moved rooms".into();
+        let during = time::macros::datetime!(2026-12-24 20:00 +01:00);
+        assert!(
+            s.event_with(during, None).is_ok(),
+            "a kept past start is allowed"
+        );
+        s.event_start_input = "2026-12-24 19:30 +01:00".into();
+        assert!(
+            s.event_with(during, None).is_err(),
+            "a moved start has to be in the future"
+        );
+    }
+
+    #[test]
+    fn an_edit_shows_that_replies_are_off() {
+        let mut entry = published_entry(None);
+        entry.replies_disabled = true;
+        let out = render_to_string(&ComposeScreen::from_entry(&entry, "b".into()));
+        assert!(out.contains("replies are off"), "{out}");
+    }
+
+    fn render_at(s: &ComposeScreen, width: u16, height: u16) -> String {
+        let theme = Theme::cyber();
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| s.render(f, f.area(), &theme)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn every_event_row_fits_an_80_by_24_terminal() {
+        // 24 rows less the tab bar and the now-playing bar leave the screen 22.
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        s.track_input = "TRACKFIELD".into();
+        s.warning_input = "WARNFIELD".into();
+        type_into(&mut s, ConfirmField::EventTitle, "PARTYTITLE");
+        s.event_start_input = "STARTFIELD".into();
+        s.event_end_input = "ENDFIELD".into();
+        s.event_where_input = "WHEREFIELD".into();
+        s.event_link_input = "LINKFIELD".into();
+        let out = render_at(&s, 80, 22);
+        for field in [
+            "PARTYTITLE",
+            "STARTFIELD",
+            "ENDFIELD",
+            "WHEREFIELD",
+            "LINKFIELD",
+            "TRACKFIELD",
+            "WARNFIELD",
+            "public",
+        ] {
+            assert!(out.contains(field), "{field} missing:\n{out}");
+        }
+    }
+
+    #[test]
+    fn the_replies_toggle_is_visible_on_a_narrow_terminal() {
+        let out = render_at(
+            &ComposeScreen::new(ComposeKind::NewEntry, "hi".into()),
+            50,
+            24,
+        );
+        assert!(out.contains("no replies"), "{out}");
+    }
+
+    #[test]
+    fn an_untouched_event_never_blocks_or_joins_an_edit() {
+        // Stored values this client would refuse if typed: a start with
+        // seconds that is already under way, a title with a trailing space and
+        // a link this client does not accept. Left alone, none of them may
+        // stop an edit of something else, or be sent back.
+        let mut entry = published_entry(Some("Old Title"));
+        entry.event = Some(Event {
+            title: "Party ".into(),
+            location: Some(String::new()),
+            link: Some("http://old.example".into()),
+            start_at: OffsetDateTime::now_utc() - time::Duration::seconds(90),
+            end_at: Some(OffsetDateTime::now_utc() + time::Duration::hours(2)),
+            utc_offset_minutes: 0,
+        });
+        let mut s = ComposeScreen::from_entry(&entry, "original body".into());
+        s.title_input = "New Title".into();
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter, KeyModifiers::empty())),
+            ComposeIntent::Submit,
+            "{:?}",
+            s.error
+        );
+        assert!(s.entry_edit().unwrap().event.is_skip());
+    }
+
+    #[test]
+    fn an_event_refusal_reads_as_what_is_wrong() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        s.event_title_input = "Party".into();
+        s.event_start_input = "2026-12-01 19:00 +00:00".into();
+        let err = s.event_with(NOW, None).unwrap_err();
+        assert!(!err.contains("configuration"), "{err}");
+        s.track_input = "not a url | a | b | c".into();
+        let err = s.parse_track().unwrap_err();
+        assert!(!err.contains("configuration"), "{err}");
+    }
+
+    #[test]
+    fn the_event_row_costs_one_line_until_it_has_a_title() {
+        let out = render_to_string(&ComposeScreen::new(ComposeKind::NewEntry, "hi".into()));
+        assert!(out.contains("type a title to add one"), "{out}");
+        assert!(!out.contains("starts"));
+        assert!(out.contains("no replies"));
+
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        type_into(&mut s, ConfirmField::EventTitle, "Party");
+        let out = render_to_string(&s);
+        assert!(out.contains("starts"), "{out}");
+        assert!(out.contains("where"));
+        assert!(
+            out.contains("blank = no event"),
+            "the focused field's hint: {out}"
+        );
     }
 
     // ---- the jukebox track (v0.8.10 § Create Entry, § Create Reply) --------
@@ -2003,9 +2810,15 @@ mod tests {
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(s.focused, ConfirmField::Warning);
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(s.focused, ConfirmField::EventTitle);
+        s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(s.focused, ConfirmField::Public);
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
-        assert_eq!(s.focused, ConfirmField::Nsfw);
+        assert_eq!(
+            s.focused,
+            ConfirmField::Nsfw,
+            "replies stay as published: no toggle"
+        );
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(s.focused, ConfirmField::Title);
     }

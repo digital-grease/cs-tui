@@ -14,9 +14,10 @@ const MAX_PAGE_LIMIT: u32 = 50;
 /// clear of per-endpoint rate limits when a page references many posts.
 const BOOKMARK_HYDRATE_CONCURRENCY: usize = 6;
 
-/// Content fetched to hydrate a bookmark reference.
+/// Content fetched to hydrate a bookmark reference. The entry is boxed: with
+/// its event (v0.9.8) it is twice the size of a reply.
 enum FetchedContent {
-    Post(Entry),
+    Post(Box<Entry>),
     Reply(Reply),
 }
 
@@ -133,7 +134,11 @@ impl Client {
         let fetched: Vec<(usize, Option<FetchedContent>)> = stream::iter(targets)
             .map(|(i, kind, id)| async move {
                 let content = match kind {
-                    BookmarkKind::Post => self.get_entry(&id).await.ok().map(FetchedContent::Post),
+                    BookmarkKind::Post => self
+                        .get_entry(&id)
+                        .await
+                        .ok()
+                        .map(|e| FetchedContent::Post(Box::new(e))),
                     BookmarkKind::Reply => {
                         self.get_reply(&id).await.ok().map(FetchedContent::Reply)
                     }
@@ -146,7 +151,7 @@ impl Client {
 
         for (i, content) in fetched {
             match content {
-                Some(FetchedContent::Post(e)) => bookmarks[i].post = Some(e),
+                Some(FetchedContent::Post(e)) => bookmarks[i].post = Some(*e),
                 Some(FetchedContent::Reply(r)) => bookmarks[i].reply = Some(r),
                 None => {}
             }

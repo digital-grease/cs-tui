@@ -788,7 +788,17 @@ impl ProfileScreen {
                         theme.base(),
                     )),
                 };
-                vec![Line::from(header), preview, Line::from("")]
+                let mut lines = vec![Line::from(header), preview];
+                // v0.9.8 § Events, masked with the rest behind a warning.
+                if let Some(event) = e.event.as_ref().filter(|_| e.cw().is_none()) {
+                    lines.push(super::event::list_line(
+                        event,
+                        time::OffsetDateTime::now_utc(),
+                        theme,
+                    ));
+                }
+                lines.push(Line::from(""));
+                lines
             },
         );
     }

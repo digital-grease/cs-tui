@@ -1,4 +1,4 @@
-//! Entry (post) read and write endpoints (`/v1/posts`, API v0.9.0).
+//! Entry (post) read and write endpoints (`/v1/posts`, API v0.9.8).
 //!
 //! Covers the feed, single-entry reads, slug resolution, create, edit, delete
 //! and reporting. Editing (§ Edit Entry) is limited to supporters, within 5
@@ -17,10 +17,13 @@
 //! module only carries and checks the field.
 use reqwest::Method;
 use serde::{Deserialize, Serialize, Serializer};
+use time::OffsetDateTime;
 
 use crate::client::Client;
 use crate::endpoint::EndpointKey;
 use crate::error::{ApiError, Result};
+use crate::events::{validate_event, without_events_topic, Event};
+use crate::profile_patch::Patch;
 use crate::types::{
     validate_flag_reason, validate_write_attachments, Attachment, Entry, FlagBody, FlagResponse,
 };
@@ -57,11 +60,27 @@ impl Client {
         cursor: Option<&str>,
         limit: Option<u32>,
     ) -> Result<(Vec<Entry>, Option<String>)> {
-        let limit = clamp_limit(limit);
-        let mut query: Vec<(&str, String)> = vec![("limit", limit.to_string())];
-        if let Some(c) = cursor {
-            query.push(("cursor", c.to_string()));
-        }
+        let query = feed_query(cursor, limit, None);
+        self.request_page(EndpointKey::EntriesList, Method::GET, "/v1/posts", &query)
+            .await
+    }
+
+    /// `GET /v1/posts?audio=1`, the jukebox: only entries with an audio
+    /// attachment (v0.9.8 § List Entries). With `genre`, only tracks in that
+    /// genre (`genre` implies `audio=1`; case is ignored and spaces count as
+    /// hyphens, so `"Hip Hop"` and `"hip-hop"` are the same filter). A blank
+    /// genre means every genre.
+    ///
+    /// Same endpoint, budget and paging rules as
+    /// [`list_entries`](Client::list_entries), short pages included: keep paging
+    /// while the cursor is `Some`.
+    pub async fn list_jukebox(
+        &self,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        genre: Option<&str>,
+    ) -> Result<(Vec<Entry>, Option<String>)> {
+        let query = feed_query(cursor, limit, Some(genre.and_then(normalize_genre)));
         self.request_page(EndpointKey::EntriesList, Method::GET, "/v1/posts", &query)
             .await
     }
@@ -76,49 +95,15 @@ impl Client {
     /// `POST /v1/posts` — create a new entry. Returns the created entry's id,
     /// final slug (server may suffix on collision), and any echo-back title.
     ///
-    /// `attachments` takes at most one, and audio only (§ Create Entry). Build
-    /// one with [`Attachment::audio`]; pass an empty slice for an entry with no
-    /// track, which omits the field rather than sending `[]`.
-    ///
-    /// `content_warning` is the short phrase readers see before the entry
-    /// (v0.9.0 § Create Entry), max 60 characters. `None` or a blank string
-    /// sends no warning.
+    /// Everything but `content` is optional; see [`NewEntry`] for each field.
+    /// The entry is checked against § Create Entry before it is sent, so a
+    /// certain `400` does not cost a rate-limit token, and normalised the way
+    /// the server would read it: a blank title, slug or warning is left off,
+    /// and the server-managed `events` topic is never sent.
     ///
     /// Rate limit: 2/min, 24/day.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_entry(
-        &self,
-        content: &str,
-        title: Option<&str>,
-        slug: Option<&str>,
-        topics: &[String],
-        is_public: bool,
-        is_nsfw: bool,
-        content_warning: Option<&str>,
-        attachments: &[Attachment],
-    ) -> Result<CreatedEntry> {
-        validate_content_topics(content, topics)?;
-        let content_warning = content_warning.map(str::trim).filter(|cw| !cw.is_empty());
-        if let Some(cw) = content_warning {
-            validate_content_warning(cw)?;
-        }
-        if let Some(t) = title {
-            validate_title(t)?;
-        }
-        if let Some(s) = slug {
-            validate_slug(s)?;
-        }
-        validate_write_attachments(attachments)?;
-        let body = CreateEntryBody {
-            content,
-            title,
-            slug,
-            topics,
-            is_public,
-            is_nsfw,
-            content_warning,
-            attachments,
-        };
+    pub async fn create_entry(&self, entry: &NewEntry) -> Result<CreatedEntry> {
+        let body = entry.normalized(OffsetDateTime::now_utc())?;
         let r: CreateEntryResponse = self
             .request(
                 EndpointKey::EntriesCreate,
@@ -163,15 +148,24 @@ impl Client {
         if let Some(title) = &edit.title {
             validate_title(title.as_str())?;
         }
-        if let Some(topics) = &edit.topics {
-            validate_topics(topics)?;
-        }
         if let Some(cw) = &edit.content_warning {
             validate_content_warning(cw)?;
         }
         if let Some(attachments) = &edit.attachments {
             validate_write_attachments(attachments)?;
         }
+        if let Some(topics) = &edit.topics {
+            // `events` belongs to the server, and counting it here would refuse
+            // an edit that only round-trips the topics of an entry that has an
+            // event. `normalized` below is what drops it from the wire.
+            validate_topics(&without_events_topic(topics))?;
+        }
+        if let Patch::Set(event) = &edit.event {
+            // Whether a past start is allowed depends on whether it changed,
+            // which only the caller can tell; it checks that one rule.
+            validate_event(event, None)?;
+        }
+        let edit = edit.normalized();
         let path = format!("/v1/posts/{post_id}");
         let r: EditEntryResponse = self
             .request(
@@ -179,7 +173,7 @@ impl Client {
                 Method::PATCH,
                 &path,
                 &[],
-                Some(edit),
+                Some(&edit),
             )
             .await?;
         Ok(r.post_id)
@@ -224,6 +218,86 @@ impl Client {
             None,
         )
         .await
+    }
+}
+
+/// A new entry for [`Client::create_entry`] (`POST /v1/posts`, § Create
+/// Entry). Build one from [`Default`] and set what the user chose.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewEntry {
+    /// Required, markdown, max 32,768 characters.
+    pub content: String,
+    /// Free-form, max 100 characters. Blank means none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Lowercase `[a-z0-9-]`, max 60, unique per author. Blank lets the server
+    /// generate one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// Max 3, lowercase. `events` is the server's and is dropped before
+    /// sending.
+    pub topics: Vec<String>,
+    /// Visible without login.
+    pub is_public: bool,
+    /// The spec field is literally `isNSFW`.
+    #[serde(rename = "isNSFW")]
+    pub is_nsfw: bool,
+    /// The short phrase readers see before the entry (v0.9.0), max 60
+    /// characters. Blank means none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_warning: Option<String>,
+    /// At most one, audio only. Build it with [`Attachment::audio`]. Left off
+    /// the wire, rather than sent as `[]`, when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// Nobody can reply, the author included (v0.9.8). Fixed once published,
+    /// so this is the only chance to set it. Sent only when on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replies_disabled: bool,
+    /// The entry's event (v0.9.8 § Events). Its start has to be in the future.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<Event>,
+}
+
+impl NewEntry {
+    /// The body to send: validated against § Create Entry, with blanks left
+    /// off and the server-managed `events` topic removed. `now` is for the
+    /// event's "must start in the future" rule.
+    fn normalized(&self, now: OffsetDateTime) -> Result<Self> {
+        let blank_to_none = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let body = Self {
+            content: self.content.clone(),
+            title: blank_to_none(&self.title),
+            slug: blank_to_none(&self.slug),
+            topics: without_events_topic(&self.topics),
+            is_public: self.is_public,
+            is_nsfw: self.is_nsfw,
+            content_warning: blank_to_none(&self.content_warning),
+            attachments: self.attachments.clone(),
+            replies_disabled: self.replies_disabled,
+            event: self.event.clone(),
+        };
+        validate_content_topics(&body.content, &body.topics)?;
+        if let Some(cw) = &body.content_warning {
+            validate_content_warning(cw)?;
+        }
+        if let Some(t) = &body.title {
+            validate_title(t)?;
+        }
+        if let Some(s) = &body.slug {
+            validate_slug(s)?;
+        }
+        validate_write_attachments(&body.attachments)?;
+        if let Some(event) = &body.event {
+            validate_event(event, Some(now))?;
+        }
+        Ok(body)
     }
 }
 
@@ -337,9 +411,27 @@ pub struct EntryEdit {
     /// only, max one; see the type docs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<Attachment>>,
+
+    /// The entry's event (v0.9.8 § Edit Entry): [`Patch::Set`] replaces it,
+    /// [`Patch::Clear`] sends `null` and removes it, [`Patch::Skip`] leaves it.
+    /// A start in the past is accepted only if it is the entry's current one,
+    /// which the caller knows and this type does not. Attendees are notified
+    /// when the start moves or the event is removed.
+    #[serde(skip_serializing_if = "Patch::is_skip")]
+    pub event: Patch<Event>,
 }
 
 impl EntryEdit {
+    /// The edit as sent: the server-managed `events` topic is never part of a
+    /// replacement topic list (§ Create Entry), however it got there.
+    fn normalized(&self) -> Self {
+        let mut edit = self.clone();
+        if let Some(topics) = &mut edit.topics {
+            *topics = without_events_topic(topics);
+        }
+        edit
+    }
+
     /// Whether this edit would send no fields at all. The server answers `400`
     /// to an empty body, so [`Client::edit_entry`] rejects one up front rather
     /// than spending a rate-limit token on a certain failure.
@@ -352,6 +444,7 @@ impl EntryEdit {
             && self.is_nsfw.is_none()
             && self.content_warning.is_none()
             && self.attachments.is_none()
+            && self.event.is_skip()
     }
 }
 
@@ -454,27 +547,6 @@ pub(crate) fn validate_content_topics(content: &str, topics: &[String]) -> Resul
     validate_topics(topics)
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateEntryBody<'a> {
-    content: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slug: Option<&'a str>,
-    topics: &'a [String],
-    is_public: bool,
-    #[serde(rename = "isNSFW")]
-    is_nsfw: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content_warning: Option<&'a str>,
-    /// Omitted rather than sent as `[]` when there is no track: § Create Entry
-    /// calls the field optional, and an entry with no attachments has nothing
-    /// to say about them.
-    #[serde(skip_serializing_if = "<[Attachment]>::is_empty")]
-    attachments: &'a [Attachment],
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateEntryResponse {
@@ -496,9 +568,73 @@ fn clamp_limit(limit: Option<u32>) -> u32 {
     limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT)
 }
 
+/// The query for `GET /v1/posts`. `jukebox` is `None` for the ordinary feed,
+/// `Some(None)` for every track, and `Some(Some(genre))` for one genre.
+fn feed_query(
+    cursor: Option<&str>,
+    limit: Option<u32>,
+    jukebox: Option<Option<String>>,
+) -> Vec<(&'static str, String)> {
+    let mut query: Vec<(&'static str, String)> = vec![("limit", clamp_limit(limit).to_string())];
+    if let Some(c) = cursor {
+        query.push(("cursor", c.to_string()));
+    }
+    match jukebox {
+        None => {}
+        // `genre` implies `audio=1`; sending both is harmless and says what is
+        // meant even to a server that read the two separately.
+        Some(genre) => {
+            query.push(("audio", "1".to_string()));
+            if let Some(g) = genre {
+                query.push(("genre", g));
+            }
+        }
+    }
+    query
+}
+
+/// A genre the way § List Entries compares them: lower case, with each run of
+/// whitespace as one hyphen. `None` for a blank genre.
+#[must_use]
+pub fn normalize_genre(genre: &str) -> Option<String> {
+    let g = genre
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_lowercase();
+    (!g.is_empty()).then_some(g)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_feed_query_asks_for_audio_only_on_the_jukebox() {
+        let feed = feed_query(Some("c1"), None, None);
+        assert_eq!(
+            feed,
+            vec![("limit", "20".to_string()), ("cursor", "c1".to_string())]
+        );
+
+        let all_tracks = feed_query(None, Some(50), Some(None));
+        assert_eq!(
+            all_tracks,
+            vec![("limit", "50".to_string()), ("audio", "1".to_string())]
+        );
+
+        let ambient = feed_query(None, None, Some(Some("ambient".into())));
+        assert!(ambient.contains(&("audio", "1".to_string())));
+        assert!(ambient.contains(&("genre", "ambient".to_string())));
+    }
+
+    #[test]
+    fn genres_compare_the_way_the_server_says() {
+        assert_eq!(normalize_genre("Hip Hop").as_deref(), Some("hip-hop"));
+        assert_eq!(normalize_genre("  lo   fi ").as_deref(), Some("lo-fi"));
+        assert_eq!(normalize_genre("ambient").as_deref(), Some("ambient"));
+        assert_eq!(normalize_genre("   "), None);
+    }
 
     #[test]
     fn clamp_limit_uses_default_when_absent() {
@@ -522,16 +658,12 @@ mod tests {
 
     #[test]
     fn create_entry_body_uses_spec_field_names() {
-        let topics = vec!["music".to_string()];
-        let body = CreateEntryBody {
-            content: "hi",
-            title: None,
-            slug: None,
-            topics: &topics,
+        let body = NewEntry {
+            content: "hi".into(),
+            topics: vec!["music".to_string()],
             is_public: true,
             is_nsfw: true,
-            content_warning: None,
-            attachments: &[],
+            ..Default::default()
         };
         let s = serde_json::to_string(&body).unwrap();
         assert!(s.contains(r#""content":"hi""#));
@@ -550,15 +682,10 @@ mod tests {
     #[test]
     fn create_entry_body_carries_an_audio_attachment() {
         let track = Attachment::audio("https://youtu.be/abc", "Artist", "Title", "synthwave");
-        let body = CreateEntryBody {
-            content: "hi",
-            title: None,
-            slug: None,
-            topics: &[],
-            is_public: false,
-            is_nsfw: false,
-            content_warning: None,
-            attachments: std::slice::from_ref(&track),
+        let body = NewEntry {
+            content: "hi".into(),
+            attachments: vec![track],
+            ..Default::default()
         };
         let v: serde_json::Value = serde_json::to_value(&body).unwrap();
         assert_eq!(v["attachments"][0]["type"], "audio");
@@ -569,15 +696,11 @@ mod tests {
 
     #[test]
     fn create_entry_body_includes_title_and_slug_when_set() {
-        let body = CreateEntryBody {
-            content: "hi",
-            title: Some("My Title"),
-            slug: Some("my-title"),
-            topics: &[],
-            is_public: false,
-            is_nsfw: false,
-            content_warning: None,
-            attachments: &[],
+        let body = NewEntry {
+            content: "hi".into(),
+            title: Some("My Title".into()),
+            slug: Some("my-title".into()),
+            ..Default::default()
         };
         let s = serde_json::to_string(&body).unwrap();
         assert!(s.contains(r#""title":"My Title""#));
@@ -743,9 +866,11 @@ mod tests {
                 width: 640,
                 height: 480,
             }]),
+            event: Patch::Clear,
         };
         let v: serde_json::Value = serde_json::to_value(&edit).unwrap();
         assert_eq!(v["content"], "body");
+        assert!(v["event"].is_null() && v.as_object().unwrap().contains_key("event"));
         assert_eq!(v["title"], "New Title");
         assert_eq!(v["topics"][0], "music");
         assert_eq!(v["isPublic"], true);
@@ -805,32 +930,153 @@ mod tests {
             is_nsfw: Some(true),
             content_warning: Some(String::new()),
             attachments: Some(Vec::new()),
+            event: Patch::Clear,
         };
         let v: serde_json::Value = serde_json::to_value(&edit).unwrap();
         assert!(!v.as_object().unwrap().contains_key("slug"));
+        assert!(
+            !v.as_object().unwrap().contains_key("repliesDisabled"),
+            "fixed once published, so an edit never sends it"
+        );
     }
 
     #[test]
     fn create_entry_body_sends_a_content_warning_only_when_set() {
-        let body = CreateEntryBody {
-            content: "hi",
-            title: None,
-            slug: None,
-            topics: &[],
-            is_public: false,
-            is_nsfw: false,
-            content_warning: Some("spiders"),
-            attachments: &[],
+        let body = NewEntry {
+            content: "hi".into(),
+            content_warning: Some("spiders".into()),
+            ..Default::default()
         };
         let v: serde_json::Value = serde_json::to_value(&body).unwrap();
         assert_eq!(v["contentWarning"], "spiders");
 
-        let none = CreateEntryBody {
+        let none = NewEntry {
             content_warning: None,
             ..body
         };
         let v: serde_json::Value = serde_json::to_value(&none).unwrap();
         assert!(!v.as_object().unwrap().contains_key("contentWarning"));
+    }
+
+    fn listening_party() -> Event {
+        Event {
+            title: "Listening party".into(),
+            location: None,
+            link: None,
+            start_at: time::macros::datetime!(2026-12-24 19:00 UTC),
+            end_at: None,
+            utc_offset_minutes: 60,
+        }
+    }
+
+    #[test]
+    fn a_new_entry_sends_replies_disabled_and_its_event_only_when_set() {
+        let plain = NewEntry {
+            content: "hi".into(),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(v.get("repliesDisabled").is_none());
+        assert!(v.get("event").is_none());
+
+        let full = NewEntry {
+            content: "hi".into(),
+            replies_disabled: true,
+            event: Some(listening_party()),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&full).unwrap();
+        assert_eq!(v["repliesDisabled"], true);
+        assert_eq!(v["event"]["title"], "Listening party");
+        assert_eq!(v["event"]["utcOffsetMinutes"], 60);
+    }
+
+    #[test]
+    fn normalizing_a_new_entry_drops_blanks_and_the_events_topic() {
+        let now = time::macros::datetime!(2026-12-20 12:00 UTC);
+        let entry = NewEntry {
+            content: "hi".into(),
+            title: Some("  ".into()),
+            slug: Some(String::new()),
+            content_warning: Some(" spiders ".into()),
+            topics: vec!["music".into(), "events".into(), "art".into(), "film".into()],
+            event: Some(listening_party()),
+            ..Default::default()
+        };
+        let body = entry.normalized(now).unwrap();
+        assert_eq!(body.title, None);
+        assert_eq!(body.slug, None);
+        assert_eq!(body.content_warning.as_deref(), Some("spiders"));
+        assert_eq!(
+            body.topics,
+            vec!["music", "art", "film"],
+            "events is the server's and does not count against the three"
+        );
+    }
+
+    #[test]
+    fn normalizing_a_new_entry_refuses_an_event_in_the_past() {
+        let after = time::macros::datetime!(2026-12-25 12:00 UTC);
+        let entry = NewEntry {
+            content: "hi".into(),
+            event: Some(listening_party()),
+            ..Default::default()
+        };
+        assert!(entry.normalized(after).is_err());
+    }
+
+    #[test]
+    fn an_entry_edit_replaces_or_removes_the_event() {
+        let set = EntryEdit {
+            event: Patch::Set(listening_party()),
+            ..Default::default()
+        };
+        assert!(!set.is_empty());
+        let v = serde_json::to_value(&set).unwrap();
+        assert_eq!(v["event"]["title"], "Listening party");
+
+        let clear = EntryEdit {
+            event: Patch::Clear,
+            ..Default::default()
+        };
+        assert!(!clear.is_empty());
+        assert_eq!(serde_json::to_string(&clear).unwrap(), r#"{"event":null}"#);
+
+        let keep = EntryEdit {
+            content: Some("c".into()),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&keep).unwrap();
+        assert!(!v.as_object().unwrap().contains_key("event"));
+        assert!(EntryEdit::default().is_empty());
+    }
+
+    #[test]
+    fn an_entry_reads_replies_disabled_and_its_event() {
+        let e: Entry = serde_json::from_str(
+            r#"{"postId":"p1","authorId":"u","authorUsername":"a","content":"c",
+                "topics":["music","events"],"repliesDisabled":true,
+                "event":{"title":"Listening party","startAt":"2026-12-24T19:00:00.000Z","utcOffsetMinutes":60}}"#,
+        )
+        .unwrap();
+        assert!(e.replies_disabled);
+        assert_eq!(e.event, Some(listening_party()));
+
+        // An unreadable event costs the event, not the entry.
+        let e: Entry = serde_json::from_str(
+            r#"{"postId":"p1","authorId":"u","authorUsername":"a","content":"c",
+                "event":{"title":"x","startAt":"next tuesday"}}"#,
+        )
+        .unwrap();
+        assert_eq!(e.post_id, "p1");
+        assert_eq!(e.event, None);
+
+        let e: Entry = serde_json::from_str(
+            r#"{"postId":"p1","authorId":"u","authorUsername":"a","content":"c","event":null,"repliesDisabled":null}"#,
+        )
+        .unwrap();
+        assert_eq!(e.event, None);
+        assert!(!e.replies_disabled);
     }
 
     #[test]

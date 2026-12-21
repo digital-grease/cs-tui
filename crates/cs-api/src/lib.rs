@@ -1,6 +1,6 @@
-//! Async Rust client for the cyberspace.online API (v0.9.0).
+//! Async Rust client for the cyberspace.online API (v0.9.8).
 //!
-//! Targets Cyberspace API v0.9.0. Comments cite that spec by section name;
+//! Targets Cyberspace API v0.9.8. Comments cite that spec by section name;
 //! the spec itself is not redistributed with this repository.
 #![deny(rust_2018_idioms)]
 
@@ -13,6 +13,7 @@ mod endpoint;
 mod entries;
 mod envelope;
 mod error;
+mod events;
 mod follows;
 mod guilds;
 mod message;
@@ -41,20 +42,27 @@ pub use circ::{
 };
 pub use client::{Client, ClientBuilder};
 pub use cmail::{
-    cmail_presence_updates_from_rtdb_event, messages_from_rtdb_event, CmailConversation,
-    CmailMessage, CmailPresence, CmailPresencePatch, CmailPresenceUpdate, CmailSendResponse,
-    CmailStartRequest, CmailTypingResponse, CmailTypingStatus, CmailUser,
+    cmail_message_updates_from_rtdb_event, cmail_presence_updates_from_rtdb_event,
+    messages_from_rtdb_event, CmailConversation, CmailDeleteResponse, CmailMessage,
+    CmailMessagePatch, CmailMessageUpdate, CmailPresence, CmailPresencePatch, CmailPresenceUpdate,
+    CmailSendResponse, CmailStartRequest, CmailTypingResponse, CmailTypingStatus, CmailUser,
 };
 pub use endpoint::EndpointKey;
 pub use entries::{
-    validate_content_warning, CreatedEntry, EntryEdit, TitleEdit, MAX_CONTENT_WARNING_LEN,
+    normalize_genre, validate_content_warning, CreatedEntry, EntryEdit, NewEntry, TitleEdit,
+    MAX_CONTENT_WARNING_LEN,
 };
-pub use error::{ApiError, ErrorCode, Result};
+pub use error::{AccountStatus, ApiError, ErrorCode, Result};
+pub use events::{
+    offset_from_minutes, offset_minutes, validate_event, without_events_topic, Attendance,
+    Attendee, Event, EVENTS_TOPIC, MAX_EVENT_LINK_LEN, MAX_EVENT_LOCATION_LEN, MAX_EVENT_TITLE_LEN,
+    MAX_UTC_OFFSET_MINUTES, MIN_UTC_OFFSET_MINUTES,
+};
 pub use follows::{Follow, FollowsDirection};
 pub use guilds::{Guild, GuildMembership, GuildRole, GuildThread, JoinedGuild, PromotedGuild};
 pub use message::{
-    message_len, message_line_count, AudioAttachment, MessageExtras, MessageStyle, MAX_MESSAGE_LEN,
-    MAX_MESSAGE_LINES,
+    message_len, message_line_count, AudioAttachment, MessageExtras, MessageStyle, TarotCard,
+    MAX_MESSAGE_LEN, MAX_MESSAGE_LINES,
 };
 pub use notes::{Note, NoteRevision};
 pub use notifications::{
@@ -80,7 +88,7 @@ pub use users::{PokeResponse, User, UserGuild};
 pub use watch::Watch;
 
 /// Spec version this client targets.
-pub const API_VERSION: &str = "v0.9.1";
+pub const API_VERSION: &str = "v0.9.8";
 /// Production API host, used unless [`ClientBuilder`] is given another.
 pub const DEFAULT_BASE_URL: &str = "https://api.cyberspace.online";
 
@@ -90,7 +98,7 @@ mod tests {
 
     #[test]
     fn constants_present() {
-        assert_eq!(API_VERSION, "v0.9.1");
+        assert_eq!(API_VERSION, "v0.9.8");
         assert!(DEFAULT_BASE_URL.starts_with("https://"));
     }
 

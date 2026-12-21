@@ -57,6 +57,20 @@ pub struct NotificationPrefs {
     pub reply: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poke: Option<bool>,
+    /// An event you are attending has started (v0.9.8 § Event notifications:
+    /// "Each type can be switched off under `notifications`"). The key is the
+    /// notification type, as it is for the three above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_starting: Option<bool>,
+    /// Somebody attends an event of yours (v0.9.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_attending: Option<bool>,
+    /// An event you are attending moved (v0.9.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_rescheduled: Option<bool>,
+    /// An event you are attending was cancelled (v0.9.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_cancelled: Option<bool>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }

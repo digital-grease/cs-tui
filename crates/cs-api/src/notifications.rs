@@ -112,6 +112,19 @@ pub enum NotificationType {
     /// A gift you sent was delivered (v0.8.10). The recipient is
     /// `actor_username`.
     GiftSent,
+    /// An event you are attending has started (v0.9.8 § Event notifications),
+    /// sent up to about a minute late. `metadata` carries `eventTitle`,
+    /// `eventStartAt`, `postSlug` and `authorUsername`.
+    EventStarting,
+    /// Somebody said they will attend an event of yours, the first time they
+    /// did (v0.9.8). The attendee is `actor_username`.
+    EventAttending,
+    /// An event you are attending moved to another future start (v0.9.8).
+    /// `eventStartAt` is the new start.
+    EventRescheduled,
+    /// An event you were attending was removed, or its entry deleted, before
+    /// it closed (v0.9.8). The entry may be gone, so the deep link can 404.
+    EventCancelled,
     #[serde(other)]
     Unknown,
 }
@@ -158,6 +171,10 @@ impl NotificationType {
             Self::RateLimitWarning => "rate_limit_warning",
             Self::GiftReceived => "gift_received",
             Self::GiftSent => "gift_sent",
+            Self::EventStarting => "event_starting",
+            Self::EventAttending => "event_attending",
+            Self::EventRescheduled => "event_rescheduled",
+            Self::EventCancelled => "event_cancelled",
             Self::Unknown => "unknown",
         }
     }
@@ -220,6 +237,49 @@ pub struct NotificationMetadata {
     /// preview next to the summary.
     #[serde(default)]
     pub message_content: Option<String>,
+
+    /// The event's title, on the `event_*` types (v0.9.8 § Event
+    /// notifications).
+    #[serde(default)]
+    pub event_title: Option<String>,
+
+    /// The event's start, epoch milliseconds, on the `event_*` types. On
+    /// `event_rescheduled` it is the new start. Read through
+    /// [`NotificationMetadata::event_start`].
+    #[serde(default, deserialize_with = "lenient_epoch_ms")]
+    pub event_start_at: Option<i64>,
+}
+
+impl NotificationMetadata {
+    /// [`Self::event_start_at`] as an instant, or `None` when it is missing or
+    /// out of range.
+    #[must_use]
+    pub fn event_start(&self) -> Option<OffsetDateTime> {
+        let ms = self.event_start_at?;
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
+    }
+}
+
+/// Read `eventStartAt` as epoch milliseconds. The spec says milliseconds, but a
+/// float or an ISO string is read rather than failing: metadata is a
+/// decoration on the notification, and a type error here would otherwise sink
+/// the whole notifications page.
+fn lenient_epoch_ms<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match raw {
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
+        Some(serde_json::Value::String(s)) => {
+            OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64)
+        }
+        _ => None,
+    })
 }
 
 /// A notification record. Shape per API v0.8.10 § Notification object: the actor is
@@ -758,6 +818,57 @@ mod tests {
     }
 
     #[test]
+    fn the_v098_event_notifications_decode_with_their_metadata() {
+        let kinds = [
+            ("event_starting", NotificationType::EventStarting),
+            ("event_attending", NotificationType::EventAttending),
+            ("event_rescheduled", NotificationType::EventRescheduled),
+            ("event_cancelled", NotificationType::EventCancelled),
+        ];
+        for (s, expected) in kinds {
+            let t: NotificationType =
+                serde_json::from_str(&format!("\"{s}\"")).expect("must decode");
+            assert_eq!(t, expected, "decoding {s}");
+            assert_eq!(t.wire(), s, "wire form of {s}");
+        }
+
+        let n: Notification = serde_json::from_str(
+            r#"{"id":"n1","type":"event_rescheduled","actorId":"u1","actorUsername":"alice",
+                "targetId":"p1","targetType":"post",
+                "metadata":{"eventTitle":"Listening party","eventStartAt":1798138800000,
+                            "postSlug":"listening-party","authorUsername":"alice"}}"#,
+        )
+        .unwrap();
+        assert_eq!(n.kind, NotificationType::EventRescheduled);
+        assert_eq!(n.metadata.event_title.as_deref(), Some("Listening party"));
+        assert_eq!(n.metadata.post_slug.as_deref(), Some("listening-party"));
+        assert_eq!(
+            n.metadata.event_start(),
+            Some(time::macros::datetime!(2026-12-24 19:00 UTC))
+        );
+    }
+
+    #[test]
+    fn an_odd_event_start_costs_the_start_not_the_page() {
+        for (raw, want) in [
+            (
+                r#"{"eventStartAt":"2026-12-24T19:00:00Z"}"#,
+                Some(1_798_138_800_000),
+            ),
+            (
+                r#"{"eventStartAt":1798138800000.0}"#,
+                Some(1_798_138_800_000),
+            ),
+            (r#"{"eventStartAt":null}"#, None),
+            (r#"{"eventStartAt":{"seconds":1}}"#, None),
+            (r#"{"eventStartAt":"soon"}"#, None),
+        ] {
+            let m: NotificationMetadata = serde_json::from_str(raw).expect(raw);
+            assert_eq!(m.event_start_at, want, "{raw}");
+        }
+    }
+
+    #[test]
     fn a_role_change_names_the_staff_member_who_made_it() {
         // v0.8.10 § How notifications are generated: the role and permission
         // changes "do carry actorId / actorUsername". Treating them as
@@ -848,6 +959,10 @@ mod tests {
             RateLimitWarning,
             GiftReceived,
             GiftSent,
+            EventStarting,
+            EventAttending,
+            EventRescheduled,
+            EventCancelled,
         ]
     };
 

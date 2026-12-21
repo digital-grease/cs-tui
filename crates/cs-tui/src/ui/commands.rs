@@ -1,4 +1,4 @@
-//! Which slash commands the server will recognize (API v0.9.0, § Commands).
+//! Which slash commands the server will recognize (API v0.9.8, § Commands).
 //!
 //! Both cIRC and C-Mail expand slash commands server-side, and anything that
 //! is not a command is posted as plain text. That is the problem this module
@@ -25,8 +25,9 @@ use std::collections::HashSet;
 
 /// Which surface is being posted to.
 ///
-/// § Commands marks `/art` and the `/mute` family cIRC-only; sending one in a
-/// C-Mail conversation is a `400`, so the client should not offer it there.
+/// § Commands marks the `/mute` family and `/localtime` cIRC-only; sending one
+/// in a C-Mail conversation is a `400`, so the client should not offer it
+/// there. `/art` was cIRC-only too until v0.9.8, which opened it to C-Mail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
     /// A cIRC room.
@@ -35,16 +36,18 @@ pub enum Surface {
     Cmail,
 }
 
-/// Commands both surfaces accept.
-const BASE: [&str; 12] = [
-    "me", "poke", "hug", "hi5", "slap", "dice", "8ball", "fortune", "gif", "song", "help",
+/// Commands both surfaces accept. v0.9.8 added `/coin`, `/spin` and
+/// `/tarot`, and opened `/art` to C-Mail.
+const BASE: [&str; 16] = [
+    "me", "poke", "hug", "hi5", "slap", "dice", "coin", "spin", "8ball", "fortune", "tarot", "gif",
+    "song", "art", "help",
     // Website-only, but documented as posting as plain text rather than
     // failing, so it is never rejected here. See the module doc.
     "img",
 ];
 
 /// Commands only a cIRC room accepts. `/localtime` arrived in v0.9.0.
-const CIRC_ONLY: [&str; 6] = ["art", "mute", "unmute", "muted", "unmuteall", "localtime"];
+const CIRC_ONLY: [&str; 5] = ["mute", "unmute", "muted", "unmuteall", "localtime"];
 
 /// The twelve text styles, each usable alone or chained with `+`.
 const STYLES: [&str; 12] = [
@@ -265,14 +268,25 @@ mod tests {
     }
 
     #[test]
-    fn the_circ_only_family_is_refused_in_cmail() {
-        for name in [
-            "/art",
-            "/mute someone",
-            "/unmute someone",
-            "/muted",
-            "/unmuteall",
+    fn the_v098_commands_work_on_both_surfaces() {
+        // v0.9.8 § Commands: `/coin`, `/spin` and `/tarot` are new, `/8ball`'s
+        // question became optional, and `/art` is no longer cIRC-only.
+        for draft in [
+            "/coin",
+            "/spin",
+            "/tarot",
+            "/tarot will it ship?",
+            "/8ball",
+            "/art\n /\\_/\\",
         ] {
+            assert!(is_known(draft, Surface::Circ), "{draft:?}");
+            assert!(is_known(draft, Surface::Cmail), "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn the_circ_only_family_is_refused_in_cmail() {
+        for name in ["/mute someone", "/unmute someone", "/muted", "/unmuteall"] {
             assert!(is_known(name, Surface::Circ), "{name} is a cIRC command");
             assert!(
                 !is_known(name, Surface::Cmail),

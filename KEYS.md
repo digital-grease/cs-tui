@@ -31,6 +31,9 @@ digits reach the screen you are on.
 | Feed, topic feed, post detail | `F` | Flag an entry or reply for review, with an optional reason |
 | Post detail | `w` | Watch / unwatch the thread for reply notifications |
 | Post detail | `v` | Show / hide a post behind its content warning |
+| Post detail | `a` | Attend an event, or stop attending it |
+| Post detail | `A` | Show who is going to an event; again for more, then to hide the list |
+| Post detail | `R` / `Q` | Reply / quote-reply (on a post with replies turned off, they say so instead) |
 | Someone else's profile | `P` | Poke them |
 | Your own profile, Posts tab | `E` | Edit the selected post (`e` edits your profile, `P` pins a post) |
 | Guild | `J` then `y` | Join (member if you are not in a guild yet, apprentice otherwise) |
@@ -50,6 +53,7 @@ digits reach the screen you are on.
 | cIRC action menu | `Esc` | Close the menu, back to the composer |
 | C-Mail conversation | `o` | Open the attachment, or play the track |
 | C-Mail conversation | `v` | Reveal a spoiler, or the original of a rewritten message |
+| C-Mail conversation | `d` then `y` | Delete your own message (with the composer unfocused) |
 | Program gallery | `m` / `t` | Switch between the gallery and your own programs / cycle the runtime filter |
 | Program gallery | `P` | Publish a program from a local file |
 | Program gallery | `d` then `y` | Recall your own program (in the `m` listing; reversible, the release history stays) |
@@ -88,15 +92,14 @@ into it, and close it to bring the text back.
 A draft longer than 10 lines is not sent. The server would not refuse it, it
 would run the extra lines into the tenth, so cs-tui says so and keeps the draft
 for you to trim. A run of blank lines counts as one line, since the server
-collapses those runs. In C-Mail that is the whole rule. In a cIRC room two
-things are exempt:
+collapses those runs. Two things are exempt:
 
-- `/art`, which has its own canvas of 80 columns by 25 rows. cs-tui checks a
-  picture against it before sending and names the limit it breaks, rather
-  than leaving the server to refuse it.
-- A text style like `/rainbow`, whose line breaks the server turns into spaces.
-  A styled draft written on several lines gets a warning first; press `Enter`
-  again to send it as one line.
+- `/art`, in a cIRC room or a C-Mail conversation, which has its own canvas of
+  80 columns by 25 rows. cs-tui checks a picture against it before sending and
+  names the limit it breaks, rather than leaving the server to refuse it.
+- In a cIRC room only, a text style like `/rainbow`, whose line breaks the
+  server turns into spaces. A styled draft written on several lines gets a
+  warning first; press `Enter` again to send it as one line.
 
 A message also holds at most 2,048 characters, with no exemptions. A longer
 draft is not sent either: a warning says how many characters to cut, and the
@@ -135,9 +138,10 @@ with `audio_volume` in [`config.toml`](CONFIG.md#behavior).
 
 With **shuffle** on, a track that plays to its end chains into a random jukebox
 post instead of stopping, indefinitely. Candidates come from the posts you have
-already browsed, topped up now and then from the public feed. Pressing `S` with
-nothing playing starts a random track right away; `s` stops the music and the
-mode together. Picking a different track by hand keeps shuffle armed, and it
+already browsed, topped up now and then from the site's jukebox. Set
+`shuffle_genre` in the config to keep it to one genre, such as `ambient`.
+Pressing `S` with nothing playing starts a random track right away; `s` stops
+the music and the mode together. Picking a different track by hand keeps shuffle armed, and it
 chains onward from whatever ends next.
 
 `<` and `>` step through the play history, mpv-style: `<` replays earlier

@@ -153,6 +153,9 @@ pub struct Config {
     pub audio_volume: Option<i64>,
     /// Start each session with shuffle mode already armed.
     pub shuffle: Option<bool>,
+    /// Keep shuffle to one jukebox genre, e.g. `ambient` or `hip-hop`. Unset
+    /// shuffles every genre.
+    pub shuffle_genre: Option<String>,
 }
 
 /// Hex/named overrides for the eight theme colors. Any omitted color keeps the
@@ -304,6 +307,10 @@ pub struct Runtime {
     /// Whether sessions begin with shuffle mode armed (never auto-playing:
     /// the first track is still started by hand, it just chains from there).
     pub shuffle: bool,
+    /// The one genre shuffle plays, compared the way the API's jukebox
+    /// filter does (lower case, spaces as hyphens; v0.9.8 § List Entries).
+    /// `None` plays every genre.
+    pub shuffle_genre: Option<String>,
     /// How the selected list row is emphasized.
     pub selection: SelectionStyle,
     /// Screen background / terminal-transparency handling. Read when the active
@@ -345,6 +352,7 @@ impl Default for Runtime {
             // Single-sourced with the player so the two never drift.
             audio_volume: crate::ui::player::DEFAULT_VOLUME,
             shuffle: false,
+            shuffle_genre: None,
             selection: SelectionStyle::Fill,
             background_mode: BackgroundMode::Theme,
         }
@@ -438,7 +446,8 @@ const TEMPLATE: &str = r##"# cs-tui configuration. Edit and restart cs-tui.
 # Timezone for absolute timestamps: "utc" or a fixed UTC offset like
 # "-05:00" / "+02:00" / "+0530". (Auto-detecting the local zone isn't reliable
 # in a threaded app, so set your offset explicitly.) Setting it also lets a bare
-# /localtime in cIRC fill in your time.
+# /localtime in cIRC fill in your time, lets an event's time be typed without an
+# offset, and shows events in your time as well as the author's.
 #timezone = "utc"
 
 # ── Behavior ─────────────────────────────────────────────────────────────────
@@ -450,7 +459,8 @@ const TEMPLATE: &str = r##"# cs-tui configuration. Edit and restart cs-tui.
 # Show NSFW posts by default (otherwise they're hidden until toggled).
 #nsfw = false
 
-# Require the two-step d → y confirmation before deleting a post/note.
+# Require the two-step d → y confirmation before deleting a post, a note or a
+# chat message.
 #confirm_deletes = true
 
 # Auto-refresh the feed in the background: new entries are prepended at the top
@@ -522,6 +532,10 @@ const TEMPLATE: &str = r##"# cs-tui configuration. Edit and restart cs-tui.
 # played by hand, and shuffle chains random jukebox posts from there.
 # true | false
 #shuffle = false
+
+# Keep shuffle to one jukebox genre, the way the website's jukebox filters:
+# case doesn't matter and spaces count as hyphens. Unset shuffles everything.
+#shuffle_genre = "ambient"
 
 # ── What other people can see ────────────────────────────────────────────────
 # These two publish your activity to other people on Cyberspace. Both are on by
@@ -752,6 +766,10 @@ impl Config {
             update_check: self.update_check.unwrap_or(d.update_check),
             audio_volume: self.audio_volume.unwrap_or(d.audio_volume).clamp(0, 130),
             shuffle: self.shuffle.unwrap_or(d.shuffle),
+            shuffle_genre: self
+                .shuffle_genre
+                .as_deref()
+                .and_then(cs_api::normalize_genre),
             selection: match self.selection.as_deref().map(str::to_ascii_lowercase) {
                 Some(s) if s == "fill" => SelectionStyle::Fill,
                 Some(s) if s == "bar" => SelectionStyle::Bar,
@@ -847,7 +865,7 @@ pub fn parse_color(s: &str) -> Option<Color> {
 }
 
 /// Parse `"utc"` or a fixed offset like `-05:00` / `+02:00` / `+0530` / `+5`.
-fn parse_tz(s: &str) -> Option<UtcOffset> {
+pub(crate) fn parse_tz(s: &str) -> Option<UtcOffset> {
     let s = s.trim().to_ascii_lowercase();
     if s == "utc" || s == "z" {
         return Some(UtcOffset::UTC);
@@ -1177,6 +1195,7 @@ mod tests {
             animate_styles: Some(false),
             audio_volume: Some(0),
             shuffle: Some(false),
+            shuffle_genre: Some(String::new()),
             mouse: Some(false),
             images: Some(false),
             hyperlinks: Some(false),
@@ -1213,6 +1232,7 @@ mod tests {
             "animate_styles",
             "audio_volume",
             "shuffle",
+            "shuffle_genre",
             "mouse",
             "images",
             "hyperlinks",
@@ -1256,6 +1276,7 @@ mod tests {
             "animate_styles",
             "audio_volume",
             "shuffle",
+            "shuffle_genre",
             "mouse",
             "images",
             "hyperlinks",
@@ -1266,6 +1287,15 @@ mod tests {
                 "starter template is missing the `{key}` option"
             );
         }
+    }
+
+    #[test]
+    fn a_shuffle_genre_is_read_the_way_the_jukebox_compares_genres() {
+        let cfg: Config = toml::from_str(r#"shuffle_genre = "  Hip Hop ""#).unwrap();
+        assert_eq!(cfg.to_runtime().shuffle_genre.as_deref(), Some("hip-hop"));
+        let blank: Config = toml::from_str(r#"shuffle_genre = "   ""#).unwrap();
+        assert_eq!(blank.to_runtime().shuffle_genre, None);
+        assert_eq!(Config::default().to_runtime().shuffle_genre, None);
     }
 
     #[test]

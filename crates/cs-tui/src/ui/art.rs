@@ -117,6 +117,91 @@ fn normalize(text: &str) -> String {
     unified
 }
 
+// ---- composing art (§ Commands: `/art`, cIRC and, since v0.9.8, C-Mail) ----
+
+/// The body to send for a composed draft.
+///
+/// An ordinary message is trimmed, as it always was, which takes blank lines off
+/// both ends but leaves the line breaks inside it alone: since v0.9.1 those are
+/// part of the message (§ Send a Message). An `/art` draft is not trimmed:
+/// § Commands says the picture goes on the lines after the command and is
+/// "stored as-is, leading spaces are preserved, because they're the picture", so
+/// trimming would eat the indentation of the first row and any trailing row that
+/// ends in spaces. Only trailing newlines are removed, since those are an
+/// artefact of composing (the full editor always leaves one) rather than part
+/// of the picture.
+pub fn send_content(draft: &str) -> String {
+    if is_art_draft(draft) {
+        return draft.trim_end_matches(['\n', '\r']).to_string();
+    }
+    draft.trim().to_string()
+}
+
+/// What to tell the reader instead of sending an `/art` draft that does not fit
+/// the canvas, [`CANVAS_COLS`] by [`CANVAS_ROWS`]
+/// (§ Commands).
+///
+/// The server refuses such a picture with a `400` naming the limit, and left to
+/// it the refusal lands in the outgoing strip as a failed send that `Ctrl+R`
+/// can only fail again. Caught here, the draft stays in the composer and the
+/// warning names the limit the way the server would.
+///
+/// The picture is the lines after the command, which is where § Commands says
+/// it goes. Anything typed after `/art` on the command's own line is counted as
+/// a row too, since the spec does not say the server ignores it. Columns are
+/// counted in UTF-16 units, the cautious reading of a JavaScript server's
+/// `.length`, as the message length is (see [`cs_api::message_len`]).
+///
+/// `content` must be an art draft (see [`is_art_draft`]) as it will be sent.
+pub fn art_canvas_notice(content: &str) -> Option<String> {
+    let rest = content.get("/art".len()..)?;
+    let (command_line, below) = match rest.split_once('\n') {
+        Some((line, below)) => (line, Some(below)),
+        None => (rest, None),
+    };
+    let mut rows: Vec<&str> = Vec::new();
+    // Past the one separator that ends the command word.
+    let inline = command_line
+        .strip_prefix(char::is_whitespace)
+        .unwrap_or(command_line);
+    if !inline.trim().is_empty() {
+        rows.push(inline);
+    }
+    if let Some(below) = below {
+        rows.extend(below.split('\n'));
+    }
+    let (max_rows, max_cols) = (CANVAS_ROWS, CANVAS_COLS);
+    if rows.len() > max_rows {
+        return Some(format!("art too tall: {} of {max_rows} rows", rows.len()));
+    }
+    rows.iter().enumerate().find_map(|(i, row)| {
+        let cols = cs_api::message_len(row);
+        (cols > max_cols).then(|| {
+            format!(
+                "art too wide: row {} is {cols} of {max_cols} columns",
+                i + 1
+            )
+        })
+    })
+}
+
+/// Whether a draft is an `/art` post: the command has to start the content, and
+/// has to be the whole first word, so `/article` is ordinary text.
+///
+/// Case-insensitive, as [`super::commands::is_known`] is: it accepts `/ART` as
+/// a command, so treating it as text here would trim the picture's indentation
+/// and then refuse it as too many lines.
+pub fn is_art_draft(draft: &str) -> bool {
+    const ART: &str = "/art";
+    // `get` rather than slicing, so a multibyte character in the first four
+    // bytes is a mismatch rather than a panic.
+    let Some(head) = draft.get(..ART.len()) else {
+        return false;
+    };
+    let rest = &draft[ART.len()..];
+    head.eq_ignore_ascii_case(ART) && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

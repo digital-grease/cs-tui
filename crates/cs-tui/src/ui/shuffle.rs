@@ -9,8 +9,10 @@
 //! - harvesting: every feed/topic/profile page the user browses is scanned for
 //!   audio attachments as it arrives, at zero extra API cost;
 //! - refilling: when the pool runs low during shuffle, a background task walks
-//!   a few pages of the global feed (the API has no audio-only listing, so the
-//!   filtering is client-side) through the client's own rate limiter.
+//!   a few pages of the jukebox (`GET /v1/posts?audio=1`, v0.9.8), where every
+//!   entry carries a track, through the client's own rate limiter. Tracks
+//!   behind a content warning and, without yt-dlp, YouTube links are still
+//!   filtered out client-side.
 //!
 //! A refill that finds nothing new marks the pool "dry" so shuffle never loops
 //! re-walking the feed head; browsing fresh tracks (or re-enabling shuffle)
@@ -33,9 +35,11 @@ const POOL_CAP: usize = 500;
 /// Kick a background refill when the pool drops below this many tracks.
 const REFILL_BELOW: usize = 10;
 
-/// Pages of the global feed one refill walk may fetch (at the spec-max 50
-/// entries each). Bounded so a music-poor feed never turns shuffle into a
-/// crawler; the per-endpoint rate limiter throttles the requests besides.
+/// Pages of the jukebox one refill walk may fetch (at the spec-max 50 entries
+/// each). Every entry there has a track, so a walk usually stops after one;
+/// the bound is for a jukebox of tracks this machine cannot play (YouTube
+/// without yt-dlp), so shuffle never turns into a crawler. The per-endpoint
+/// rate limiter throttles the requests besides.
 pub const REFILL_MAX_PAGES: usize = 4;
 
 /// Stop a refill walk early once it has found this many candidate tracks
@@ -53,7 +57,7 @@ pub struct ShufflePool {
     seen: HashSet<String>,
     /// URLs played most recently (newest last), to avoid quick repeats.
     recent: VecDeque<String>,
-    /// Where the next refill walk resumes in the global feed (`None` = top).
+    /// Where the next refill walk resumes in the jukebox (`None` = top).
     pub cursor: Option<String>,
     /// A refill task is in flight; only one runs at a time.
     pub fetch_inflight: bool,
@@ -69,6 +73,9 @@ pub struct ShufflePool {
     /// play stay in the pool, just never picked, so installing yt-dlp
     /// mid-session would bring them back.
     youtube_playable: bool,
+    /// The one genre shuffle plays (config `shuffle_genre`), normalised the
+    /// way the API compares genres. `None` admits every genre.
+    genre: Option<String>,
 }
 
 impl ShufflePool {
@@ -83,7 +90,36 @@ impl ShufflePool {
             pending_play: false,
             refill_dry: false,
             youtube_playable: true,
+            genre: None,
         }
+    }
+
+    /// Keep the pool to one genre, or to every genre with `None`. Set once
+    /// from the config; tracks already held are not re-checked, since the pool
+    /// starts empty.
+    pub fn set_genre(&mut self, genre: Option<String>) {
+        self.genre = genre;
+    }
+
+    /// The genre the pool is kept to, for the refill walk to ask for.
+    #[must_use]
+    pub fn genre(&self) -> Option<&str> {
+        self.genre.as_deref()
+    }
+
+    /// Whether `entry`'s track may join the pool: always, unless a genre is
+    /// set and the track's genre is not it.
+    #[must_use]
+    pub fn admits(&self, entry: &Entry) -> bool {
+        let Some(want) = self.genre.as_deref() else {
+            return true;
+        };
+        entry.attachments.iter().any(|a| match a {
+            cs_api::Attachment::Audio { genre, .. } => {
+                cs_api::normalize_genre(genre).as_deref() == Some(want)
+            }
+            _ => false,
+        })
     }
 
     /// Record whether YouTube tracks can play (see the field).
@@ -128,10 +164,12 @@ impl ShufflePool {
     /// tracks were new.
     ///
     /// A track behind a content warning is never harvested: shuffle would
-    /// otherwise play what the reader has not chosen to see.
+    /// otherwise play what the reader has not chosen to see. With a genre set,
+    /// neither is a track of any other genre.
     pub fn harvest(&mut self, entries: &[Entry]) -> usize {
         let tracks: Vec<_> = entries
             .iter()
+            .filter(|e| self.admits(e))
             .filter_map(|e| jukebox_track(super::cw::listed_attachments(e)))
             .collect();
         self.add_tracks(tracks)
@@ -314,6 +352,39 @@ mod tests {
         assert_eq!(
             pool.pick_seeded(None, 0).unwrap().url,
             "https://youtu.be/abc"
+        );
+    }
+
+    fn genre_entry(url: &str, genre: &str) -> Entry {
+        let mut e = audio_entry(url);
+        if let Attachment::Audio { genre: g, .. } = &mut e.attachments[0] {
+            *g = genre.to_string();
+        }
+        e
+    }
+
+    #[test]
+    fn a_genre_keeps_the_pool_to_that_genre() {
+        let mut pool = ShufflePool::new();
+        pool.set_genre(Some("hip-hop".into()));
+        let added = pool.harvest(&[
+            genre_entry("https://youtu.be/a", "hip-hop"),
+            // Compared the way the API compares them.
+            genre_entry("https://youtu.be/b", "Hip Hop"),
+            genre_entry("https://youtu.be/c", "ambient"),
+            genre_entry("https://youtu.be/d", ""),
+        ]);
+        assert_eq!(added, 2);
+        assert_eq!(pool.len(), 2);
+
+        // With none set, every genre is welcome.
+        let mut open = ShufflePool::new();
+        assert_eq!(
+            open.harvest(&[
+                genre_entry("https://youtu.be/c", "ambient"),
+                genre_entry("https://youtu.be/d", ""),
+            ]),
+            2
         );
     }
 

@@ -424,6 +424,14 @@ fn entry_item(entry: &Entry, theme: &Theme) -> ListItem<'static> {
         if !snippet.is_empty() {
             lines.push(Line::from(Span::styled(snippet, theme.base())));
         }
+        // v0.9.8 § Events. The `events` topic lists exactly these.
+        if let Some(event) = &entry.event {
+            lines.push(super::event::list_line(
+                event,
+                time::OffsetDateTime::now_utc(),
+                theme,
+            ));
+        }
     }
     if !crate::config::get().compact {
         lines.push(Line::from(""));

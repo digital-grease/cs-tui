@@ -1,11 +1,11 @@
-//! Optional message fields shared by cIRC and C-Mail (API v0.9.0, § Message
+//! Optional message fields shared by cIRC and C-Mail (API v0.9.8, § Message
 //! fields under Commands), and the line rule both surfaces apply to `content`
 //! since v0.9.1 (see [`MAX_MESSAGE_LINES`]).
 //!
 //! Both chat systems expand the same slash commands server-side, so both come
 //! back with the same optional extras beyond `content`: an attachment, a text
-//! style, the flags that say a message was an action, a dice roll, an 8-ball or
-//! a fortune, and cIRC's deletion tombstone. They are modelled once here and
+//! style, the flags that say a message was an action, a dice roll, an 8-ball, a
+//! fortune or a tarot draw, and the deletion tombstone. They are modelled once here and
 //! `#[serde(flatten)]`-ed into `CircMessage` and `CmailMessage`.
 //!
 //! Everything is optional. A plain text message carries none of it, and an RTDB
@@ -244,11 +244,98 @@ pub struct MessageExtras {
     #[serde(default)]
     pub fortune_text: Option<String>,
 
-    /// cIRC only. The message was deleted by its author: `content` is
-    /// `[DELETED]` and every other field above is gone. Render a tombstone
-    /// rather than text.
+    /// The action was a tarot draw (`/tarot`, v0.9.8). `content` is complete
+    /// on its own ("pulled The Fool: …"); [`Self::tarot`] is the card.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub is_tarot: bool,
+
+    /// The card a `/tarot` drew. Decoded leniently: an unreadable card costs
+    /// the card, never the message, whose `content` already says it all.
+    ///
+    /// Boxed, since every chat message held in memory carries this field and
+    /// only a `/tarot` draw fills it.
+    #[serde(default, deserialize_with = "lenient_tarot")]
+    pub tarot: Option<Box<TarotCard>>,
+
+    /// The message was deleted by its author: `content` is `[DELETED]` and
+    /// every other field above is gone. Render a tombstone rather than text.
+    /// cIRC since v0.8.4, C-Mail since v0.9.8 (§ Delete a Message).
     #[serde(default, deserialize_with = "null_as_default")]
     pub deleted: bool,
+}
+
+/// A card drawn by `/tarot` (v0.9.8 § Message fields):
+/// `{ id, name, reversed, fortune, image, keywords, meaning }`.
+///
+/// The spec gives the keys and not their types, so each one is read
+/// forgivingly: an `id` may be a number or a string, and `keywords` and
+/// `meaning` may be a list or a single string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TarotCard {
+    #[serde(default, deserialize_with = "string_or_number")]
+    pub id: Option<String>,
+    /// The card's name, e.g. "The Fool".
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    /// Drawn upside down, which reverses its meaning.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reversed: bool,
+    /// The fortune it told.
+    #[serde(default)]
+    pub fortune: Option<String>,
+    /// A picture of the card.
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default, deserialize_with = "string_list")]
+    pub keywords: Vec<String>,
+    /// "Up to six upright or reversed points", matching how it was drawn.
+    #[serde(default, deserialize_with = "string_list")]
+    pub meaning: Vec<String>,
+}
+
+fn lenient_tarot<'de, D>(deserializer: D) -> std::result::Result<Option<Box<TarotCard>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .filter(serde_json::Value::is_object)
+        .and_then(|value| serde_json::from_value(value).ok())
+        .map(Box::new))
+}
+
+fn string_or_number<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::String(s)) => Some(s),
+            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        },
+    )
+}
+
+fn string_list<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::Array(items)) => items
+                .into_iter()
+                .filter_map(|v| match v {
+                    serde_json::Value::String(s) => Some(s),
+                    _ => None,
+                })
+                .filter(|s| !s.trim().is_empty())
+                .collect(),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => vec![s],
+            _ => Vec::new(),
+        },
+    )
 }
 
 /// Decode `audioAttachment`, degrading to `None` on anything unexpected.
@@ -322,6 +409,45 @@ impl MessageExtras {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tarot_draw_decodes_with_its_card() {
+        let extras: MessageExtras = serde_json::from_str(
+            r#"{"isAction":true,"isTarot":true,"tarot":{"id":0,"name":"The Fool","reversed":true,
+                "fortune":"Leap, and the net will appear","image":"https://example.com/fool.png",
+                "keywords":["beginnings","innocence"],"meaning":["recklessness","risk"]}}"#,
+        )
+        .unwrap();
+        assert!(extras.is_tarot);
+        let card = extras.tarot.expect("card");
+        assert_eq!(card.id.as_deref(), Some("0"));
+        assert_eq!(card.name, "The Fool");
+        assert!(card.reversed);
+        assert_eq!(card.keywords, vec!["beginnings", "innocence"]);
+        assert_eq!(card.meaning.len(), 2);
+    }
+
+    #[test]
+    fn an_odd_tarot_card_costs_the_card_not_the_message() {
+        for raw in [
+            r#"{"isTarot":true,"tarot":"The Fool"}"#,
+            r#"{"isTarot":true,"tarot":null}"#,
+            r#"{"isTarot":true,"tarot":[]}"#,
+        ] {
+            let extras: MessageExtras = serde_json::from_str(raw).expect(raw);
+            assert!(extras.is_tarot, "{raw}");
+            assert_eq!(extras.tarot, None, "{raw}");
+        }
+        // Single strings where lists were expected still read.
+        let extras: MessageExtras = serde_json::from_str(
+            r#"{"tarot":{"name":"The Star","keywords":"hope","meaning":null,"id":"star"}}"#,
+        )
+        .unwrap();
+        let card = extras.tarot.unwrap();
+        assert_eq!(card.keywords, vec!["hope"]);
+        assert!(card.meaning.is_empty());
+        assert_eq!(card.id.as_deref(), Some("star"));
+    }
 
     #[test]
     fn a_message_counts_its_lines_with_blank_runs_collapsed() {

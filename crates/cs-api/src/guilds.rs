@@ -21,6 +21,7 @@ use crate::client::Client;
 use crate::endpoint::EndpointKey;
 use crate::entries::{validate_content_topics, validate_slug, validate_title, CreatedEntry};
 use crate::error::Result;
+use crate::events::{validate_event, without_events_topic, Event};
 use crate::types::Entry;
 
 const DEFAULT_PAGE_LIMIT: u32 = 20;
@@ -181,6 +182,9 @@ struct CreateGuildThreadBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     slug: Option<&'a str>,
     topics: &'a [String],
+    /// The thread's event (v0.9.8 § Create Guild Thread, § Events).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<&'a Event>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,7 +267,11 @@ impl Client {
     /// (§ Create Guild Thread). Validation mirrors [`Client::create_entry`];
     /// guild threads carry no public/NSFW flags.
     ///
-    /// Rate limit: 2/min, 15/day.
+    /// `event` is optional (v0.9.8): a thread can carry one, under the same
+    /// rules as an entry's, start in the future included. The server-managed
+    /// `events` topic is dropped from `topics` before sending.
+    ///
+    /// Rate limit: 2/min, 24/day.
     pub async fn create_guild_thread(
         &self,
         guild_slug: &str,
@@ -271,19 +279,25 @@ impl Client {
         title: Option<&str>,
         thread_slug: Option<&str>,
         topics: &[String],
+        event: Option<&Event>,
     ) -> Result<CreatedEntry> {
-        validate_content_topics(content, topics)?;
+        let topics = without_events_topic(topics);
+        validate_content_topics(content, &topics)?;
         if let Some(t) = title {
             validate_title(t)?;
         }
         if let Some(s) = thread_slug {
             validate_slug(s)?;
         }
+        if let Some(event) = event {
+            validate_event(event, Some(OffsetDateTime::now_utc()))?;
+        }
         let body = CreateGuildThreadBody {
             content,
             title,
             slug: thread_slug,
-            topics,
+            topics: &topics,
+            event,
         };
         let path = format!("/v1/guilds/{guild_slug}/posts");
         let r: CreatedThreadResponse = self
@@ -596,12 +610,14 @@ mod tests {
             title: None,
             slug: None,
             topics: &topics,
+            event: None,
         };
         let s = serde_json::to_string(&body).unwrap();
         assert!(s.contains(r#""content":"hi""#));
         assert!(s.contains(r#""topics":["music"]"#));
         assert!(!s.contains("title"));
         assert!(!s.contains("slug"));
+        assert!(!s.contains("event"));
         // Guild threads have no public/NSFW flags.
         assert!(!s.contains("isPublic"));
         assert!(!s.contains("isNSFW"));
@@ -614,10 +630,34 @@ mod tests {
             title: Some("T"),
             slug: Some("t"),
             topics: &[],
+            event: None,
         };
         let s = serde_json::to_string(&body).unwrap();
         assert!(s.contains(r#""title":"T""#));
         assert!(s.contains(r#""slug":"t""#));
+    }
+
+    #[test]
+    fn create_thread_body_carries_an_event() {
+        let event = Event {
+            title: "Guild meetup".into(),
+            location: Some("cIRC #guild".into()),
+            link: None,
+            start_at: time::macros::datetime!(2026-12-24 19:00 UTC),
+            end_at: None,
+            utc_offset_minutes: -300,
+        };
+        let body = CreateGuildThreadBody {
+            content: "hi",
+            title: None,
+            slug: None,
+            topics: &[],
+            event: Some(&event),
+        };
+        let v = serde_json::to_value(&body).unwrap();
+        assert_eq!(v["event"]["title"], "Guild meetup");
+        assert_eq!(v["event"]["location"], "cIRC #guild");
+        assert_eq!(v["event"]["utcOffsetMinutes"], -300);
     }
 
     #[test]

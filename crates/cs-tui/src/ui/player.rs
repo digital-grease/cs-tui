@@ -364,10 +364,14 @@ pub(crate) fn test_handle(url: &str, token: u64) -> Handle {
 /// Render the bar's "shuffle is hunting for a track" state — shown while
 /// shuffle is armed with nothing loaded (pool refill in flight), so an armed
 /// mode is never invisible and the off toggle stays discoverable.
-pub fn render_search_bar(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+pub fn render_search_bar(frame: &mut Frame<'_>, area: Rect, theme: &Theme, genre: Option<&str>) {
+    let hunting = match genre {
+        Some(genre) => format!("shuffle · finding {genre} tracks…"),
+        None => "shuffle · finding a jukebox post…".to_string(),
+    };
     let spans = vec![
         Span::styled("♪ ⋯ ", theme.accent_style().add_modifier(Modifier::BOLD)),
-        Span::styled("shuffle · finding a jukebox post…", theme.base()),
+        Span::styled(hunting, theme.base()),
         Span::styled("  ·  S shuffle off", theme.muted_style()),
     ];
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -539,7 +543,7 @@ mod tests {
         use ratatui::Terminal;
         let theme = Theme::cyber();
         let mut term = Terminal::new(TestBackend::new(60, 1)).unwrap();
-        term.draw(|f| render_search_bar(f, f.area(), &theme))
+        term.draw(|f| render_search_bar(f, f.area(), &theme, None))
             .unwrap();
         let text: String = term
             .backend()
