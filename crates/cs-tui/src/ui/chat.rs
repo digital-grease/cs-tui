@@ -1,4 +1,4 @@
-//! Shared chat-message rendering for cIRC and C-Mail (API v0.8.4).
+//! Shared chat-message rendering for cIRC and C-Mail (API v0.9.8).
 //!
 //! Both chat systems expand the same slash commands server-side, so both come
 //! back with the same optional extras beyond `content` (§ Message fields), and

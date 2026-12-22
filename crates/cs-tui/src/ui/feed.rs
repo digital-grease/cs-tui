@@ -382,6 +382,11 @@ impl FeedScreen {
                 // the warning the author just added would show it unmasked.
                 item.content_warning = f.content_warning.clone();
                 item.topics = f.topics.clone();
+                // The event travels with the `events` topic the server keeps
+                // in step with it (v0.9.8): a rescheduled or removed event
+                // must not leave the old time on the row.
+                item.event = f.event.clone();
+                item.replies_disabled = f.replies_disabled;
                 item.edited_at = f.edited_at;
             }
         }
@@ -411,6 +416,8 @@ impl FeedScreen {
         item.content_warning = fresh.content_warning.clone();
         item.topics = fresh.topics.clone();
         item.attachments = fresh.attachments.clone();
+        item.event = fresh.event.clone();
+        item.replies_disabled = fresh.replies_disabled;
         item.is_public = fresh.is_public;
         item.is_nsfw = fresh.is_nsfw;
         item.edited_at = fresh.edited_at;
@@ -1287,6 +1294,36 @@ mod tests {
             .map(|i| s.list.items[*i].post_id.clone())
             .collect();
         assert_eq!(visible[s.list.selected], "b");
+    }
+
+    #[test]
+    fn a_rescheduled_event_reaches_the_row() {
+        let party = |days: i64| cs_api::Event {
+            title: "Party".into(),
+            location: None,
+            link: None,
+            start_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(days),
+            end_at: None,
+            utc_offset_minutes: 0,
+        };
+        let mut held = entry("a", "a", false);
+        held.event = Some(party(1));
+        let mut s = FeedScreen::new();
+        s.apply_initial(Ok((vec![held.clone(), entry("b", "b", false)], None)));
+
+        // The head poll: same entries, the event moved a day.
+        let mut moved = held.clone();
+        moved.event = Some(party(2));
+        moved.replies_disabled = true;
+        s.apply_new_head(vec![moved.clone(), entry("b", "b", false)]);
+        assert_eq!(s.list.items[0].event, Some(party(2)));
+        assert!(s.list.items[0].replies_disabled);
+
+        // An edit that removed it.
+        let mut removed = moved;
+        removed.event = None;
+        assert!(s.apply_edited_entry(&removed));
+        assert_eq!(s.list.items[0].event, None);
     }
 
     #[test]

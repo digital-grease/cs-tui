@@ -1,4 +1,4 @@
-//! Decoding the `/art` payload carried by a chat message (API v0.8.4).
+//! Decoding the `/art` payload carried by a chat message (API v0.9.8).
 //!
 //! Art is posted with `/art` (§ Commands) and comes back as a message whose
 //! `style` is `"art"` and whose `content` is base64-encoded rather than readable

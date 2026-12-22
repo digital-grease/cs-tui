@@ -46,6 +46,22 @@ const YOUTUBE_HOSTS: &[&str] = &[
     "www.youtu.be",
 ];
 
+/// The length of `s` as every limit in this crate measures it: UTF-16 code
+/// units, the `.length` a JavaScript server sees.
+///
+/// § Content Limits gives every limit in "chars" without naming the unit. The
+/// two readings agree except for characters outside the Basic Multilingual
+/// Plane (most emoji), which are one character but two units, and the unit
+/// count is never the smaller. Counting units is therefore the reading that
+/// cannot pass text a server counting `.length` would refuse, and one unit for
+/// every limit means a title, a reply and a message are never measured two
+/// different ways. The cost is that emoji-heavy text is held to fewer
+/// characters than a server counting characters would allow.
+#[must_use]
+pub fn text_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
 /// Decode a field that has a `Default`, treating an explicit JSON `null` as
 /// that default.
 ///
@@ -362,13 +378,12 @@ fn is_youtube_url(url: &str) -> bool {
 /// answer `400` for: at most [`MAX_ATTACHMENTS`], audio only, and the three
 /// required audio fields within their ceilings.
 ///
-/// [`Attachment::Unknown`] passes. It is how this client preserves an
-/// attachment shape it has never seen — § Edit Entry replaces the whole list, so
-/// an unknown attachment has to be re-sendable or an edit would silently drop
-/// it — and refusing one here would break that the day the API adds a third
-/// kind. An image is the opposite case: the spec names it as a `400` outright,
-/// so it is worth failing on locally with an explanation the server will not
-/// give.
+/// Anything but audio is refused, an [`Attachment::Unknown`] included: since
+/// v0.8.10 § Create Entry and § Edit Entry say "Audio only", so any other kind
+/// is a certain `400`. (An unknown attachment is still decoded and kept for
+/// display; the compose screen leaves `attachments` out of an edit whenever
+/// the entry carries something it cannot express, which is what keeps it.)
+/// An image gets its own message, since the website is where images go.
 pub fn validate_write_attachments(attachments: &[Attachment]) -> Result<()> {
     if attachments.len() > MAX_ATTACHMENTS {
         return Err(ApiError::Config(format!(
@@ -392,7 +407,11 @@ pub fn validate_write_attachments(attachments: &[Attachment]) -> Result<()> {
                 genre,
                 ..
             } => validate_audio_attachment(src, origin, artist, title, genre)?,
-            Attachment::Unknown(_) => {}
+            Attachment::Unknown(_) => {
+                return Err(ApiError::Config(
+                    "only an audio track can be attached here".into(),
+                ));
+            }
         }
     }
     Ok(())
@@ -428,7 +447,7 @@ fn validate_audio_attachment(
                 "an audio attachment needs a {label}"
             )));
         }
-        if value.chars().count() > max {
+        if text_len(value) > max {
             return Err(ApiError::Config(format!(
                 "audio {label} exceeds {max} characters"
             )));
@@ -624,7 +643,7 @@ pub(crate) fn validate_flag_reason(reason: Option<&str>) -> Result<()> {
     let Some(reason) = reason else {
         return Ok(());
     };
-    if reason.chars().count() > MAX_FLAG_REASON_LEN {
+    if text_len(reason) > MAX_FLAG_REASON_LEN {
         return Err(ApiError::Config(format!(
             "flag reason exceeds {MAX_FLAG_REASON_LEN} characters"
         )));
@@ -726,12 +745,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_attachment_still_round_trips_through_an_edit() {
-        // § Edit Entry replaces the whole list, so a shape this build has never
-        // seen has to be re-sendable or an edit would silently drop it. Only an
-        // image is named as a 400, so only an image is refused here.
+    fn only_audio_goes_on_the_write_path() {
+        // § Create Entry and § Edit Entry: "Audio only". Any other kind,
+        // including one this build has never seen, is a certain 400.
         let future = Attachment::Unknown(serde_json::json!({"type": "video", "src": "x"}));
-        assert!(validate_write_attachments(std::slice::from_ref(&future)).is_ok());
+        assert!(validate_write_attachments(std::slice::from_ref(&future)).is_err());
     }
 
     #[test]
@@ -741,6 +759,8 @@ mod tests {
             "authorId": "uid",
             "authorUsername": "someone",
             "content": "markdown content",
+            "title": "Optional Title",
+            "slug": "optional-title",
             "topics": ["music", "linux"],
             "repliesCount": 5,
             "bookmarksCount": 2,
@@ -753,6 +773,8 @@ mod tests {
         let e: Entry = serde_json::from_str(raw).unwrap();
         assert_eq!(e.post_id, "abc123");
         assert_eq!(e.author_username, "someone");
+        assert_eq!(e.title.as_deref(), Some("Optional Title"));
+        assert_eq!(e.slug.as_deref(), Some("optional-title"));
         assert_eq!(e.topics, vec!["music", "linux"]);
         assert_eq!(e.replies_count, 5);
         assert_eq!(e.bookmarks_count, 2);
@@ -1119,8 +1141,8 @@ mod tests {
 
     #[test]
     fn unknown_attachment_round_trips_verbatim() {
-        // § Edit Entry sends attachments back to the server, so an attachment
-        // this client didn't understand has to come out exactly as it went in.
+        // An attachment this client didn't understand is kept exactly as it
+        // arrived, so nothing is lost by holding or re-encoding the entry.
         let raw = r#"{"type":"video","src":"https://x/y.mp4","width":1920,"captions":[{"lang":"en","url":"https://x/y.vtt"}]}"#;
         let a: Attachment = serde_json::from_str(raw).unwrap();
         let re_encoded = serde_json::to_string(&a).unwrap();

@@ -551,6 +551,194 @@ mod tests {
         }
     }
 
+    /// The limit § Rate Limits (and each endpoint's own section) documents for
+    /// `key`, as (per minute, per hour, per day). An exhaustive match: adding a
+    /// key does not compile until its documented limit is written down here.
+    fn documented(key: EndpointKey) -> (Option<u32>, Option<u32>, Option<u32>) {
+        use EndpointKey::*;
+        const N: Option<u32> = None;
+        let m = Some;
+        match key {
+            // Auth routes: no documented limit, except these two.
+            AuthLogin | AuthRefresh => (N, N, N),
+            AuthResendVerification => (m(1), m(5), N),
+            AuthCheckUsername => (m(10), m(60), N),
+            // Read Actions table, 45/min rows (entry-by-slug from its section).
+            EntriesList | RepliesList | UsersListPosts | UsersListReplies | TopicsListPosts
+            | GuildsThreadsList | CmailRead | CircRead | UsersGetPostBySlug => (m(45), N, N),
+            // Read Actions table, 30/min rows, plus the event reads' sections.
+            TopicsList
+            | BookmarksList
+            | NotesList
+            | NotificationsList
+            | NotificationsUnreadCount
+            | FollowsList
+            | UsersGet
+            | UsersListGuilds
+            | GuildsList
+            | GuildsMembersList
+            | WatchStatus
+            | WatchesList
+            | CmailList
+            | CircList
+            | EventsAttendance
+            | EventsAttendees => (m(30), N, N),
+            CmailTypingRead | CircUsers => (m(60), N, N),
+            Search => (m(30), m(60), m(200)),
+            // Write Actions table.
+            EntriesCreate | GuildsThreadsCreate => (m(2), N, m(24)),
+            RepliesCreate => (m(3), N, m(48)),
+            FollowsCreate | FollowsDelete => (m(3), N, m(15)),
+            UsersPoke => (N, m(1), m(8)),
+            NotesCreate => (m(3), N, m(30)),
+            BookmarksCreate => (m(5), N, m(75)),
+            ProgramsPublish => (m(3), N, m(40)),
+            ProgramsRecall => (m(5), N, N),
+            GuildsJoin | GuildsLeave | GuildsPromote => (m(3), N, m(15)),
+            UsersUpdateMe | SettingsUpdate => (m(2), N, m(15)),
+            WatchCreate => (m(10), N, m(100)),
+            CmailSend | CircSend => (m(15), m(150), m(1000)),
+            CmailStart => (m(5), m(30), m(50)),
+            CmailMarkRead | CircMarkRead => (m(60), N, N),
+            CmailTyping => (m(120), N, N),
+            CircPresence => (m(90), N, N),
+            CircDeleteMessage | CmailDeleteMessage => (m(5), N, m(30)),
+            Flag => (m(5), m(20), m(50)),
+            // Per-endpoint sections only.
+            EntriesEdit | RepliesEdit => (m(5), N, m(30)),
+            EventsAttend => (m(10), N, m(100)),
+            // No documented limit. § Get Own Profile's "30/min" sits after a
+            // paragraph about both profile routes, but the table names only
+            // "View user profile"; read as the other user's profile.
+            EntriesGet
+            | EntriesDelete
+            | RepliesGet
+            | RepliesDelete
+            | UsersGetMe
+            | BookmarksDelete
+            | NotificationsMarkRead
+            | NotificationsMarkAllRead
+            | NotesGet
+            | NotesGetRevision
+            | NotesListRevisions
+            | NotesUpdate
+            | NotesDelete
+            | SettingsGet
+            | WatchDelete
+            | GuildsGet
+            | ProgramsList
+            | ProgramsSource => (N, N, N),
+        }
+    }
+
+    #[test]
+    fn every_key_carries_the_limit_the_spec_documents() {
+        use EndpointKey::*;
+        let all = [
+            AuthLogin,
+            AuthRefresh,
+            AuthResendVerification,
+            AuthCheckUsername,
+            EntriesList,
+            EntriesGet,
+            EntriesCreate,
+            EntriesEdit,
+            EntriesDelete,
+            RepliesList,
+            RepliesGet,
+            RepliesCreate,
+            RepliesEdit,
+            RepliesDelete,
+            Flag,
+            UsersGetMe,
+            UsersGet,
+            UsersListPosts,
+            UsersGetPostBySlug,
+            UsersListReplies,
+            UsersListGuilds,
+            UsersUpdateMe,
+            UsersPoke,
+            BookmarksList,
+            BookmarksCreate,
+            BookmarksDelete,
+            FollowsList,
+            FollowsCreate,
+            FollowsDelete,
+            NotificationsList,
+            NotificationsUnreadCount,
+            NotificationsMarkRead,
+            NotificationsMarkAllRead,
+            NotesList,
+            NotesGet,
+            NotesGetRevision,
+            NotesListRevisions,
+            NotesCreate,
+            NotesUpdate,
+            NotesDelete,
+            TopicsList,
+            TopicsListPosts,
+            SettingsGet,
+            SettingsUpdate,
+            WatchStatus,
+            WatchCreate,
+            WatchDelete,
+            WatchesList,
+            GuildsList,
+            GuildsGet,
+            GuildsMembersList,
+            GuildsThreadsList,
+            GuildsThreadsCreate,
+            GuildsJoin,
+            GuildsPromote,
+            GuildsLeave,
+            CmailStart,
+            CmailList,
+            CmailRead,
+            CmailSend,
+            CmailMarkRead,
+            CmailTyping,
+            CmailTypingRead,
+            CmailDeleteMessage,
+            CircList,
+            CircRead,
+            CircSend,
+            CircMarkRead,
+            CircDeleteMessage,
+            CircUsers,
+            CircPresence,
+            Search,
+            EventsAttendance,
+            EventsAttend,
+            EventsAttendees,
+            ProgramsList,
+            ProgramsSource,
+            ProgramsPublish,
+            ProgramsRecall,
+        ];
+        for key in all {
+            let rl = key.rate_limit();
+            assert_eq!(
+                (rl.per_minute, rl.per_hour, rl.per_day),
+                documented(key),
+                "{key:?}"
+            );
+        }
+        // The two second dimensions (§ Rate Limits: "15 per room", "40 per
+        // conversation").
+        assert_eq!(
+            CircPresence.scoped_rate_limit().and_then(|r| r.per_minute),
+            Some(15)
+        );
+        assert_eq!(
+            CmailTyping.scoped_rate_limit().and_then(|r| r.per_minute),
+            Some(40)
+        );
+        assert!(all
+            .iter()
+            .filter(|k| !matches!(k, CircPresence | CmailTyping))
+            .all(|k| k.scoped_rate_limit().is_none()));
+    }
+
     #[test]
     fn the_v098_event_and_cmail_delete_routes_carry_their_documented_caps() {
         // § Attendance Status and § List Attendees: 30/min each.

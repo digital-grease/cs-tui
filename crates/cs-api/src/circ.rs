@@ -1,4 +1,4 @@
-//! cIRC REST endpoints (`/v1/circ`, API v0.8.4): multi-user chat rooms.
+//! cIRC REST endpoints (`/v1/circ`, API v0.9.8): multi-user chat rooms.
 //!
 //! Structurally the same as [C-Mail](crate::cmail): sending goes through REST
 //! (sanitised, rate-limited, identity set server-side); live messages come from
@@ -26,7 +26,7 @@
 use std::time::Duration;
 
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::client::Client;
@@ -53,21 +53,21 @@ const DEFAULT_IDLE_AFTER_MS: i64 = 600_000;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CircRoom {
-    #[serde(alias = "roomId", default)]
+    #[serde(alias = "roomId", default, deserialize_with = "null_as_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub slug: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
     /// Milliseconds since Unix epoch.
     #[serde(default)]
     pub last_message_at: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub sort_order: i64,
     /// How many people are in the room right now (v0.8.4, § List Rooms), i.e.
     /// how many entries [`Client::list_circ_room_users`] would return. Defaults
     /// to 0 when the server omits it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub online_count: u32,
 }
 
@@ -358,13 +358,13 @@ pub struct CircSendResponse {
 #[serde(rename_all = "camelCase")]
 pub struct CircDeleteResponse {
     /// Room the deleted message was in.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub room_id: String,
     /// Id of the message that was tombstoned.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub message_id: String,
     /// Always `true` on success: the message is now a tombstone.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub deleted: bool,
 }
 
@@ -431,19 +431,30 @@ impl CircRoomUser {
 #[serde(rename_all = "camelCase")]
 pub struct CircPresenceResponse {
     /// Room the announcement was for.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub room_id: String,
     /// Whether the server recorded the heartbeat.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub ok: bool,
-    /// How often to re-announce, in milliseconds.
-    #[serde(default = "default_heartbeat_ms")]
+    /// How often to re-announce, in milliseconds. A `null` reads as absent:
+    /// failing the heartbeat over it would retry and leave the reader
+    /// invisible.
+    #[serde(
+        default = "default_heartbeat_ms",
+        deserialize_with = "heartbeat_ms_or_default"
+    )]
     pub heartbeat_ms: i64,
     /// How long a heartbeat stays good for, in milliseconds.
-    #[serde(default = "default_stale_after_ms")]
+    #[serde(
+        default = "default_stale_after_ms",
+        deserialize_with = "stale_after_ms_or_default"
+    )]
     pub stale_after_ms: i64,
     /// How long without activity counts as idle, in milliseconds.
-    #[serde(default = "default_idle_after_ms")]
+    #[serde(
+        default = "default_idle_after_ms",
+        deserialize_with = "idle_after_ms_or_default"
+    )]
     pub idle_after_ms: i64,
 }
 
@@ -714,7 +725,7 @@ impl Client {
         if let Some(before) = before {
             query.push(("before", before.to_string()));
         }
-        let path = format!("/v1/circ/{room_id}");
+        let path = format!("/v1/circ/{}", crate::client::seg(room_id)?);
         let (messages, cursor): (Vec<CircMessage>, Cursor) = self
             .request_page_cursor(EndpointKey::CircRead, Method::GET, &path, &query)
             .await?;
@@ -737,7 +748,7 @@ impl Client {
     ) -> Result<CircSendResponse> {
         validate_circ_content(content)?;
         let body = SendMessageBody { content };
-        let path = format!("/v1/circ/{room_id}");
+        let path = format!("/v1/circ/{}", crate::client::seg(room_id)?);
         self.request(EndpointKey::CircSend, Method::POST, &path, &[], Some(&body))
             .await
     }
@@ -763,7 +774,11 @@ impl Client {
         room_id: &str,
         message_id: &str,
     ) -> Result<CircDeleteResponse> {
-        let path = format!("/v1/circ/{room_id}/messages/{message_id}");
+        let path = format!(
+            "/v1/circ/{}/messages/{}",
+            crate::client::seg(room_id)?,
+            crate::client::seg(message_id)?
+        );
         self.request::<CircDeleteResponse, ()>(
             EndpointKey::CircDeleteMessage,
             Method::DELETE,
@@ -799,14 +814,18 @@ impl Client {
     ) -> Result<FlagResponse> {
         validate_flag_reason(reason)?;
         let body = FlagBody { reason };
-        let path = format!("/v1/circ/{room_id}/messages/{message_id}/flag");
+        let path = format!(
+            "/v1/circ/{}/messages/{}/flag",
+            crate::client::seg(room_id)?,
+            crate::client::seg(message_id)?
+        );
         self.request(EndpointKey::Flag, Method::POST, &path, &[], Some(&body))
             .await
     }
 
     /// `POST /v1/circ/:roomId/read`: mark the room as viewed.
     pub async fn mark_circ_read(&self, room_id: &str) -> Result<()> {
-        let path = format!("/v1/circ/{room_id}/read");
+        let path = format!("/v1/circ/{}/read", crate::client::seg(room_id)?);
         self.request_unit(EndpointKey::CircMarkRead, Method::POST, &path, &[])
             .await
     }
@@ -823,7 +842,7 @@ impl Client {
     /// The endpoint isn't paginated; the page envelope is decoded anyway
     /// because that's how the API wraps every list, and the cursor is dropped.
     pub async fn list_circ_room_users(&self, room_id: &str) -> Result<Vec<CircRoomUser>> {
-        let path = format!("/v1/circ/{room_id}/users");
+        let path = format!("/v1/circ/{}/users", crate::client::seg(room_id)?);
         let (users, _cursor) = self
             .request_page::<CircRoomUser>(EndpointKey::CircUsers, Method::GET, &path, &[])
             .await?;
@@ -861,7 +880,7 @@ impl Client {
         let body = PresenceBody {
             last_activity: last_activity_ms,
         };
-        let path = format!("/v1/circ/{room_id}/presence");
+        let path = format!("/v1/circ/{}/presence", crate::client::seg(room_id)?);
         self.request_scoped(
             EndpointKey::CircPresence,
             Some(room_id),
@@ -882,7 +901,7 @@ impl Client {
     /// on the same per-room budget as the heartbeat, so it carries the same
     /// scope. The `{ roomId, ok }` body carries nothing worth returning.
     pub async fn leave_circ_room(&self, room_id: &str) -> Result<()> {
-        let path = format!("/v1/circ/{room_id}/presence");
+        let path = format!("/v1/circ/{}/presence", crate::client::seg(room_id)?);
         self.request_unit_scoped(
             EndpointKey::CircPresence,
             Some(room_id),
@@ -1181,6 +1200,20 @@ fn default_idle_after_ms() -> i64 {
     DEFAULT_IDLE_AFTER_MS
 }
 
+fn heartbeat_ms_or_default<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or(DEFAULT_HEARTBEAT_MS))
+}
+
+fn stale_after_ms_or_default<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or(DEFAULT_STALE_AFTER_MS))
+}
+
+fn idle_after_ms_or_default<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or(DEFAULT_IDLE_AFTER_MS))
+}
+
 /// The next-page cursor for a room read.
 ///
 /// The server's cursor when it sends one. An explicit `null` is the end of the
@@ -1247,6 +1280,30 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn a_null_in_a_room_or_a_presence_reply_costs_the_field_only() {
+        let r: CircRoom = serde_json::from_str(
+            r#"{"id":"general","slug":null,"name":null,"sortOrder":null,"onlineCount":null,"lastMessageAt":null}"#,
+        )
+        .unwrap();
+        assert_eq!(r.id, "general");
+        assert_eq!(r.online_count, 0);
+
+        // A null cadence falls back to the documented defaults rather than
+        // failing the heartbeat, which would retry and leave the reader invisible.
+        let p: CircPresenceResponse = serde_json::from_str(
+            r#"{"roomId":"general","ok":true,"heartbeatMs":null,"staleAfterMs":null,"idleAfterMs":null}"#,
+        )
+        .unwrap();
+        assert_eq!(p.heartbeat_ms, DEFAULT_HEARTBEAT_MS);
+        assert_eq!(p.stale_after_ms, DEFAULT_STALE_AFTER_MS);
+        assert_eq!(p.idle_after_ms, DEFAULT_IDLE_AFTER_MS);
+
+        let d: CircDeleteResponse =
+            serde_json::from_str(r#"{"roomId":null,"messageId":"m1","deleted":null}"#).unwrap();
+        assert_eq!(d.message_id, "m1");
+    }
 
     /// A minimal [`tracing::Subscriber`] that counts the events emitted while it
     /// is the thread's default, so a test can assert that a dropped realtime

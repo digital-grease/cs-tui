@@ -16,7 +16,7 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::client::Client;
 use crate::endpoint::EndpointKey;
 use crate::error::{ApiError, Result};
-use crate::types::null_as_default;
+use crate::types::{null_as_default, text_len};
 
 /// The topic the server puts on every entry that has an event, and strips from
 /// what a client sends (§ Create Entry). It is not the author's to choose, so
@@ -108,6 +108,28 @@ pub fn offset_minutes(offset: UtcOffset) -> i32 {
     offset.whole_minutes() as i32
 }
 
+impl Event {
+    /// The event as it should be sent: title trimmed, and a blank location
+    /// or link left off rather than sent as whitespace. The checks in
+    /// [`validate_event`] measure the trimmed form, so this is what keeps the
+    /// wire and the check in step.
+    #[must_use]
+    pub fn trimmed(&self) -> Self {
+        let blank_to_none = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        Self {
+            title: self.title.trim().to_string(),
+            location: blank_to_none(&self.location),
+            link: blank_to_none(&self.link),
+            ..self.clone()
+        }
+    }
+}
+
 /// Check an event against § Events before it is sent.
 ///
 /// `now` is when the event is being created, for the "must be in the future"
@@ -119,13 +141,13 @@ pub fn validate_event(event: &Event, now: Option<OffsetDateTime>) -> Result<()> 
     if title.is_empty() {
         return Err(ApiError::Config("an event needs a title".into()));
     }
-    if title.chars().count() > MAX_EVENT_TITLE_LEN {
+    if text_len(title) > MAX_EVENT_TITLE_LEN {
         return Err(ApiError::Config(format!(
             "event title exceeds {MAX_EVENT_TITLE_LEN} characters"
         )));
     }
     if let Some(location) = &event.location {
-        if location.chars().count() > MAX_EVENT_LOCATION_LEN {
+        if text_len(location) > MAX_EVENT_LOCATION_LEN {
             return Err(ApiError::Config(format!(
                 "event location exceeds {MAX_EVENT_LOCATION_LEN} characters"
             )));
@@ -160,7 +182,7 @@ pub fn validate_event(event: &Event, now: Option<OffsetDateTime>) -> Result<()> 
 /// matched, so `https://` on its own, or a string that merely begins with the
 /// scheme, does not pass for a link.
 fn validate_event_link(link: &str) -> Result<()> {
-    if link.chars().count() > MAX_EVENT_LINK_LEN {
+    if text_len(link) > MAX_EVENT_LINK_LEN {
         return Err(ApiError::Config(format!(
             "event link exceeds {MAX_EVENT_LINK_LEN} characters"
         )));
@@ -230,7 +252,7 @@ impl Client {
     ///
     /// Rate limit: 30/min.
     pub async fn attendance(&self, post_id: &str) -> Result<Attendance> {
-        let path = format!("/v1/posts/{post_id}/attend");
+        let path = format!("/v1/posts/{}/attend", crate::client::seg(post_id)?);
         self.request::<Attendance, ()>(EndpointKey::EventsAttendance, Method::GET, &path, &[], None)
             .await
     }
@@ -246,7 +268,7 @@ impl Client {
     ///
     /// Rate limit: 10/min, 100/day.
     pub async fn attend(&self, post_id: &str) -> Result<Attendance> {
-        let path = format!("/v1/posts/{post_id}/attend");
+        let path = format!("/v1/posts/{}/attend", crate::client::seg(post_id)?);
         self.request::<Attendance, ()>(EndpointKey::EventsAttend, Method::POST, &path, &[], None)
             .await
     }
@@ -257,7 +279,7 @@ impl Client {
     /// Rate limit: 10/min, 100/day, counted here in one budget with
     /// [`attend`](Client::attend).
     pub async fn unattend(&self, post_id: &str) -> Result<Attendance> {
-        let path = format!("/v1/posts/{post_id}/attend");
+        let path = format!("/v1/posts/{}/attend", crate::client::seg(post_id)?);
         self.request::<Attendance, ()>(EndpointKey::EventsAttend, Method::DELETE, &path, &[], None)
             .await
     }
@@ -277,7 +299,7 @@ impl Client {
         if let Some(c) = cursor {
             query.push(("cursor", c.to_string()));
         }
-        let path = format!("/v1/posts/{post_id}/attendees");
+        let path = format!("/v1/posts/{}/attendees", crate::client::seg(post_id)?);
         self.request_page(EndpointKey::EventsAttendees, Method::GET, &path, &query)
             .await
     }
@@ -459,6 +481,19 @@ mod tests {
         .unwrap();
         assert_eq!(a.username, "someone");
         assert!(a.created_at.is_some());
+    }
+
+    #[test]
+    fn what_is_sent_is_what_was_checked() {
+        let mut e = event();
+        e.title = format!("{}    ", "x".repeat(100));
+        e.location = Some("   ".into());
+        e.link = Some(" https://example.com ".into());
+        let t = e.trimmed();
+        assert_eq!(t.title.len(), 100);
+        assert_eq!(t.location, None);
+        assert_eq!(t.link.as_deref(), Some("https://example.com"));
+        assert!(validate_event(&t, None).is_ok());
     }
 
     #[test]

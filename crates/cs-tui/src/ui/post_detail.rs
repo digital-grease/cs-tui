@@ -1332,7 +1332,7 @@ impl PostDetailScreen {
             format!(
                 "report {} · enter send · esc cancel · reason optional · {}/{MAX_FLAG_REASON}",
                 prompt.target.label(),
-                prompt.reason.chars().count()
+                cs_api::text_len(&prompt.reason)
             )
         } else if self.confirming_delete {
             "really delete this post? y=yes, any other key=cancel".to_string()

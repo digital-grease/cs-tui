@@ -22,7 +22,7 @@ use crate::endpoint::EndpointKey;
 use crate::entries::{validate_content_topics, validate_slug, validate_title, CreatedEntry};
 use crate::error::Result;
 use crate::events::{validate_event, without_events_topic, Event};
-use crate::types::Entry;
+use crate::types::{null_as_default, Entry};
 
 const DEFAULT_PAGE_LIMIT: u32 = 20;
 const MAX_PAGE_LIMIT: u32 = 50;
@@ -51,14 +51,15 @@ pub enum GuildRole {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Guild {
+    #[serde(deserialize_with = "null_as_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub slug: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub founder_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub founder_username: String,
     #[serde(default)]
     pub icon: Option<String>,
@@ -73,19 +74,19 @@ pub struct Guild {
     /// Founders and members only. Apprentices are counted separately, in
     /// `apprentice_count`, and the guild list is ordered on this field alone
     /// (API v0.8.6 § List Guilds).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub member_count: u32,
     /// Apprentices (API v0.8.6 § List Guilds). Guilds that predate
     /// apprenticeships omit the field, which the spec says to read as 0, so a
     /// `#[serde(default)]` `u32` is exactly the documented behaviour. Use
     /// [`Guild::headcount`] for the total rather than either count alone.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub apprentice_count: u32,
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub created_at: Option<OffsetDateTime>,
     /// Caller's membership, populated by `GET /v1/guilds/:slug` and absent (so
     /// `false`/`None`) in list responses.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_member: bool,
     /// Caller's role in this guild, which since v0.8.6 may be
     /// [`GuildRole::Apprentice`] as well as founder or member (§ Get Guild).
@@ -226,7 +227,7 @@ impl Client {
     /// a caller that reads `is_member` as "this is my guild" now has to check
     /// the role too: an apprentice is in the guild without wearing its badge.
     pub async fn get_guild(&self, slug: &str) -> Result<Guild> {
-        let path = format!("/v1/guilds/{slug}");
+        let path = format!("/v1/guilds/{}", crate::client::seg(slug)?);
         self.request::<Guild, ()>(EndpointKey::GuildsGet, Method::GET, &path, &[], None)
             .await
     }
@@ -243,7 +244,7 @@ impl Client {
         limit: Option<u32>,
     ) -> Result<(Vec<GuildMembership>, Option<String>)> {
         let query = page_query(cursor, limit);
-        let path = format!("/v1/guilds/{slug}/members");
+        let path = format!("/v1/guilds/{}/members", crate::client::seg(slug)?);
         self.request_page(EndpointKey::GuildsMembersList, Method::GET, &path, &query)
             .await
     }
@@ -257,7 +258,7 @@ impl Client {
         limit: Option<u32>,
     ) -> Result<(Vec<GuildThread>, Option<String>)> {
         let query = page_query(cursor, limit);
-        let path = format!("/v1/guilds/{slug}/posts");
+        let path = format!("/v1/guilds/{}/posts", crate::client::seg(slug)?);
         self.request_page(EndpointKey::GuildsThreadsList, Method::GET, &path, &query)
             .await
     }
@@ -282,6 +283,8 @@ impl Client {
         event: Option<&Event>,
     ) -> Result<CreatedEntry> {
         let topics = without_events_topic(topics);
+        let event = event.map(Event::trimmed);
+        let event = event.as_ref();
         validate_content_topics(content, &topics)?;
         if let Some(t) = title {
             validate_title(t)?;
@@ -299,7 +302,7 @@ impl Client {
             topics: &topics,
             event,
         };
-        let path = format!("/v1/guilds/{guild_slug}/posts");
+        let path = format!("/v1/guilds/{}/posts", crate::client::seg(guild_slug)?);
         let r: CreatedThreadResponse = self
             .request(
                 EndpointKey::GuildsThreadsCreate,
@@ -331,7 +334,7 @@ impl Client {
     ///
     /// Rate limit: 3/min, 15/day.
     pub async fn join_guild(&self, slug: &str) -> Result<JoinedGuild> {
-        let path = format!("/v1/guilds/{slug}/join");
+        let path = format!("/v1/guilds/{}/join", crate::client::seg(slug)?);
         self.request::<JoinedGuild, ()>(EndpointKey::GuildsJoin, Method::POST, &path, &[], None)
             .await
     }
@@ -355,7 +358,7 @@ impl Client {
     ///
     /// Rate limit: 3/min, 15/day.
     pub async fn promote_guild(&self, slug: &str) -> Result<PromotedGuild> {
-        let path = format!("/v1/guilds/{slug}/promote");
+        let path = format!("/v1/guilds/{}/promote", crate::client::seg(slug)?);
         self.request::<PromotedGuild, ()>(
             EndpointKey::GuildsPromote,
             Method::POST,
@@ -380,7 +383,7 @@ impl Client {
     ///
     /// Rate limit: 3/min, 15/day.
     pub async fn leave_guild(&self, slug: &str) -> Result<String> {
-        let path = format!("/v1/guilds/{slug}/leave");
+        let path = format!("/v1/guilds/{}/leave", crate::client::seg(slug)?);
         let r: LeftGuild = self
             .request::<LeftGuild, ()>(EndpointKey::GuildsLeave, Method::POST, &path, &[], None)
             .await?;
@@ -400,6 +403,21 @@ fn page_query(cursor: Option<&str>, limit: Option<u32>) -> Vec<(&'static str, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_null_in_a_guild_costs_the_field_not_the_page() {
+        let g: Guild = serde_json::from_str(
+            r#"{"id":"g1","name":null,"slug":"owls","founderId":null,"founderUsername":null,
+                "memberCount":null,"apprenticeCount":null,"isMember":null}"#,
+        )
+        .unwrap();
+        assert_eq!(g.slug, "owls");
+        assert_eq!(g.founder_username, "");
+        assert_eq!(
+            g.apprentice_count, 0,
+            "§ List Guilds: read a missing count as 0"
+        );
+    }
 
     #[test]
     fn guild_role_decodes_known_and_unknown() {

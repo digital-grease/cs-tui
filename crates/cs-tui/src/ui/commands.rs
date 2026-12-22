@@ -21,6 +21,11 @@
 //! - **Styles chain with `+`** (`/comic+rainbow`), and every style combines
 //!   except `/spoiler`, which is rejected in a chain even though each name in
 //!   it is individually valid.
+//!
+//! Only a *command-shaped* word is checked: letters and digits, with the `:`
+//! and `+` the forms above use. Plain text that merely starts with `/` (a path
+//! like `/usr/bin`, a subreddit like `/r/rust`, `/shrug ¯\_(ツ)_/¯` aside) can
+//! be no command's name, and "plain text is posted as-is", so it sends.
 use std::collections::HashSet;
 
 /// Which surface is being posted to.
@@ -94,6 +99,15 @@ pub fn is_known(draft: &str, surface: Surface) -> bool {
     let Some(rest) = word.strip_prefix('/') else {
         return true;
     };
+    // Not shaped like a command name at all: plain text, which the server
+    // posts as written, so there is no typo here to catch.
+    if !rest.is_empty()
+        && !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '+')
+    {
+        return true;
+    }
     // `/dice:4:20` carries its arguments in the command word; match the name.
     let name = rest.split(':').next().unwrap_or_default().to_lowercase();
     if name.is_empty() {
@@ -264,6 +278,22 @@ mod tests {
         for draft in ["/dcie 2d6", "/halp", "/rainbo hi", "/"] {
             assert!(!is_known(draft, Surface::Circ), "{draft:?}");
             assert!(!is_known(draft, Surface::Cmail), "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn text_that_only_starts_with_a_slash_is_plain_text() {
+        // § Commands: "Plain text is posted as-is." No command's name has a
+        // second `/`, a dot or a bracket in it, so these are not typos.
+        for draft in [
+            "/r/rust is great",
+            "/usr/bin/env",
+            "/etc/hosts",
+            "/o\\ hi",
+            "/:)",
+        ] {
+            assert!(is_known(draft, Surface::Circ), "{draft:?}");
+            assert!(is_known(draft, Surface::Cmail), "{draft:?}");
         }
     }
 

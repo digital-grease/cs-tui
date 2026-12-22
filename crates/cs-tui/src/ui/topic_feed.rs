@@ -144,6 +144,8 @@ impl TopicFeedScreen {
         item.content_warning = fresh.content_warning.clone();
         item.topics = fresh.topics.clone();
         item.attachments = fresh.attachments.clone();
+        item.event = fresh.event.clone();
+        item.replies_disabled = fresh.replies_disabled;
         item.is_public = fresh.is_public;
         item.is_nsfw = fresh.is_nsfw;
         item.edited_at = fresh.edited_at;

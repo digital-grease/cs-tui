@@ -1,4 +1,4 @@
-//! Full-text search (`GET /v1/search`, API v0.8.4).
+//! Full-text search (`GET /v1/search`, API v0.9.8).
 //!
 //! `type=all` returns a grouped preview (up to 8 hits per group, no pagination);
 //! a specific `type` returns a paginated list whose `cursor` is the next page
@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::client::Client;
 use crate::endpoint::EndpointKey;
 use crate::error::{ApiError, Result};
+use crate::types::null_as_default;
 
 const MAX_QUERY_LEN: usize = 512;
 
@@ -33,43 +34,111 @@ impl SearchType {
 
 /// A user search hit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "UserHitWire")]
 pub struct UserHit {
-    #[serde(alias = "id", default)]
     pub user_id: String,
-    #[serde(default)]
     pub username: String,
-    #[serde(default)]
     pub display_name: Option<String>,
-    #[serde(default)]
     pub profile_picture_url: Option<String>,
-    #[serde(default)]
     pub supporter_icon: Option<String>,
+}
+
+// The hit types are read through wire structs so that the documented id
+// (`userId`, `postId`, `replyId`) and the bare `id` some responses carry are
+// two fields, not a serde alias: as an alias, a hit carrying both was a
+// "duplicate field" error that failed the whole search. Every field also
+// tolerates `null`, so one odd value costs that value, not the results.
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserHitWire {
+    #[serde(default, deserialize_with = "null_as_default")]
+    user_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    username: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    profile_picture_url: Option<String>,
+    #[serde(default)]
+    supporter_icon: Option<String>,
+}
+
+impl From<UserHitWire> for UserHit {
+    fn from(w: UserHitWire) -> Self {
+        Self {
+            user_id: first_non_empty(w.user_id, w.id),
+            username: w.username,
+            display_name: w.display_name,
+            profile_picture_url: w.profile_picture_url,
+            supporter_icon: w.supporter_icon,
+        }
+    }
+}
+
+fn first_non_empty(documented: String, fallback: String) -> String {
+    if documented.is_empty() {
+        fallback
+    } else {
+        documented
+    }
 }
 
 /// A post (entry) search hit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "PostHitWire")]
 pub struct PostHit {
-    #[serde(alias = "id", default)]
     pub post_id: String,
-    #[serde(default)]
     pub author_id: String,
-    #[serde(default)]
     pub author_username: String,
-    #[serde(default)]
     pub content: String,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub slug: Option<String>,
-    #[serde(default)]
     pub topics: Vec<String>,
     /// The entry's content warning (v0.9.0 § Create Entry). § Search does not
     /// list it among a post hit's fields; it is read when the server sends it
     /// so a warned post is never previewed unmasked in the results.
-    #[serde(default)]
     pub content_warning: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PostHitWire {
+    #[serde(default, deserialize_with = "null_as_default")]
+    post_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    author_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    author_username: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    content: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    topics: Vec<String>,
+    #[serde(default)]
+    content_warning: Option<String>,
+}
+
+impl From<PostHitWire> for PostHit {
+    fn from(w: PostHitWire) -> Self {
+        Self {
+            post_id: first_non_empty(w.post_id, w.id),
+            author_id: w.author_id,
+            author_username: w.author_username,
+            content: w.content,
+            title: w.title,
+            slug: w.slug,
+            topics: w.topics,
+            content_warning: w.content_warning,
+        }
+    }
 }
 
 impl PostHit {
@@ -86,18 +155,42 @@ impl PostHit {
 
 /// A reply search hit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "ReplyHitWire")]
 pub struct ReplyHit {
-    #[serde(alias = "id", default)]
     pub reply_id: String,
-    #[serde(default)]
     pub post_id: String,
-    #[serde(default)]
     pub content: String,
-    #[serde(default)]
     pub parent_post_author: Option<String>,
-    #[serde(default)]
     pub parent_post_content: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplyHitWire {
+    #[serde(default, deserialize_with = "null_as_default")]
+    reply_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    post_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    content: String,
+    #[serde(default)]
+    parent_post_author: Option<String>,
+    #[serde(default)]
+    parent_post_content: Option<String>,
+}
+
+impl From<ReplyHitWire> for ReplyHit {
+    fn from(w: ReplyHitWire) -> Self {
+        Self {
+            reply_id: first_non_empty(w.reply_id, w.id),
+            post_id: w.post_id,
+            content: w.content,
+            parent_post_author: w.parent_post_author,
+            parent_post_content: w.parent_post_content,
+        }
+    }
 }
 
 /// A single search result, discriminated by the `type` field. Unknown types
@@ -172,7 +265,7 @@ fn validate_query(query: &str) -> Result<()> {
     if trimmed.is_empty() {
         return Err(ApiError::Config("search query cannot be empty".into()));
     }
-    if query.chars().count() > MAX_QUERY_LEN {
+    if crate::types::text_len(query) > MAX_QUERY_LEN {
         return Err(ApiError::Config(format!(
             "search query exceeds {MAX_QUERY_LEN} characters"
         )));
@@ -183,6 +276,34 @@ fn validate_query(query: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hit_with_both_id_spellings_or_nulls_still_decodes() {
+        let hit: SearchHit = serde_json::from_str(
+            r#"{"type":"post","postId":"p1","id":"p1","authorUsername":null,"topics":null,"content":null}"#,
+        )
+        .unwrap();
+        let SearchHit::Post(p) = hit else {
+            panic!("post")
+        };
+        assert_eq!(p.post_id, "p1");
+        assert!(p.topics.is_empty());
+
+        let hit: SearchHit =
+            serde_json::from_str(r#"{"type":"user","userId":"u1","id":"u1","username":null}"#)
+                .unwrap();
+        assert!(matches!(hit, SearchHit::User(u) if u.user_id == "u1"));
+
+        let hit: SearchHit = serde_json::from_str(
+            r#"{"type":"reply","replyId":"r1","id":"r1","postId":null,"content":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(hit, SearchHit::Reply(r) if r.reply_id == "r1"));
+
+        // The documented spelling alone, and the legacy one alone, both work.
+        let hit: SearchHit = serde_json::from_str(r#"{"type":"post","id":"p2"}"#).unwrap();
+        assert!(matches!(hit, SearchHit::Post(p) if p.post_id == "p2"));
+    }
 
     #[test]
     fn preview_decodes_grouped_shape() {

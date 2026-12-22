@@ -181,7 +181,7 @@ impl PublishForm {
         if name.is_empty() {
             return Err("a program needs a name".into());
         }
-        if name.chars().count() > MAX_PROGRAM_NAME_LEN {
+        if cs_api::text_len(name) > MAX_PROGRAM_NAME_LEN {
             return Err(format!("name must be ≤{MAX_PROGRAM_NAME_LEN} characters"));
         }
         if !name
@@ -193,7 +193,7 @@ impl PublishForm {
         if self.description.trim().is_empty() {
             return Err("a program needs a description".into());
         }
-        if self.description.trim().chars().count() > MAX_PROGRAM_DESCRIPTION_LEN {
+        if cs_api::text_len(self.description.trim()) > MAX_PROGRAM_DESCRIPTION_LEN {
             return Err(format!(
                 "description must be ≤{MAX_PROGRAM_DESCRIPTION_LEN} characters"
             ));

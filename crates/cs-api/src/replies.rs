@@ -35,14 +35,14 @@ impl Client {
         if let Some(c) = cursor {
             query.push(("cursor", c.to_string()));
         }
-        let path = format!("/v1/posts/{post_id}/replies");
+        let path = format!("/v1/posts/{}/replies", crate::client::seg(post_id)?);
         self.request_page(EndpointKey::RepliesList, Method::GET, &path, &query)
             .await
     }
 
     /// `GET /v1/replies/:id` — fetch a single reply.
     pub async fn get_reply(&self, reply_id: &str) -> Result<Reply> {
-        let path = format!("/v1/replies/{reply_id}");
+        let path = format!("/v1/replies/{}", crate::client::seg(reply_id)?);
         self.request::<Reply, ()>(EndpointKey::RepliesGet, Method::GET, &path, &[], None)
             .await
     }
@@ -103,7 +103,7 @@ impl Client {
     pub async fn edit_reply(&self, reply_id: &str, content: &str) -> Result<String> {
         validate_reply_content(content)?;
         let body = EditReplyBody { content };
-        let path = format!("/v1/replies/{reply_id}");
+        let path = format!("/v1/replies/{}", crate::client::seg(reply_id)?);
         let r: EditReplyResponse = self
             .request(
                 EndpointKey::RepliesEdit,
@@ -118,7 +118,7 @@ impl Client {
 
     /// `DELETE /v1/replies/:id` — soft-delete a reply. Only the author can.
     pub async fn delete_reply(&self, reply_id: &str) -> Result<()> {
-        let path = format!("/v1/replies/{reply_id}");
+        let path = format!("/v1/replies/{}", crate::client::seg(reply_id)?);
         self.request_unit(EndpointKey::RepliesDelete, Method::DELETE, &path, &[])
             .await
     }
@@ -137,7 +137,7 @@ impl Client {
     pub async fn flag_reply(&self, reply_id: &str, reason: Option<&str>) -> Result<FlagResponse> {
         validate_flag_reason(reason)?;
         let body = FlagBody { reason };
-        let path = format!("/v1/replies/{reply_id}/flag");
+        let path = format!("/v1/replies/{}/flag", crate::client::seg(reply_id)?);
         self.request(EndpointKey::Flag, Method::POST, &path, &[], Some(&body))
             .await
     }
@@ -149,7 +149,7 @@ fn validate_reply_content(content: &str) -> Result<()> {
     if content.trim().is_empty() {
         return Err(ApiError::Config("reply content cannot be empty".into()));
     }
-    if content.chars().count() > MAX_CONTENT_LEN {
+    if crate::types::text_len(content) > MAX_CONTENT_LEN {
         return Err(ApiError::Config(format!(
             "reply content exceeds {MAX_CONTENT_LEN} characters"
         )));

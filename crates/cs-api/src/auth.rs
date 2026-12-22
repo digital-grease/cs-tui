@@ -119,7 +119,24 @@ impl Client {
     ///
     /// Returns the server's `sent` flag. Rate limit: 1/min, 5/hour, separate
     /// from every other auth route.
+    ///
+    /// The idToken in the body lasts about an hour. When the server refuses
+    /// it (`401`), the token is refreshed and the call made once more, as
+    /// every authenticated call does; without that, an hour-old session sent
+    /// this, got a 401 and was logged out with its refresh token still good.
     pub async fn resend_verification(&self) -> Result<bool> {
+        match self.resend_verification_once().await {
+            Err(ApiError::Unauthorized) if !self.tokens().await.refresh_token.is_empty() => {
+                self.refresh()
+                    .await
+                    .map_err(crate::client::refresh_failure)?;
+                self.resend_verification_once().await
+            }
+            other => other,
+        }
+    }
+
+    async fn resend_verification_once(&self) -> Result<bool> {
         let id_token = self.tokens().await.id_token;
         if id_token.is_empty() {
             return Err(ApiError::Unauthorized);

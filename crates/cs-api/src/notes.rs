@@ -13,7 +13,6 @@ use crate::error::{ApiError, Result};
 const DEFAULT_PAGE_LIMIT: u32 = 20;
 const MAX_PAGE_LIMIT: u32 = 50;
 const MAX_CONTENT_LEN: usize = 32_768;
-const MAX_TOPICS: usize = 3;
 
 /// A private note. `revision_number` is the latest committed revision; use
 /// `Client::get_note_revision` to retrieve an earlier one.
@@ -72,14 +71,14 @@ impl Client {
 
     /// `GET /v1/notes/:id` — fetch the latest revision of a note.
     pub async fn get_note(&self, note_id: &str) -> Result<Note> {
-        let path = format!("/v1/notes/{note_id}");
+        let path = format!("/v1/notes/{}", crate::client::seg(note_id)?);
         self.request::<Note, ()>(EndpointKey::NotesGet, Method::GET, &path, &[], None)
             .await
     }
 
     /// `GET /v1/notes/:id?revision=N` — fetch a specific revision.
     pub async fn get_note_revision(&self, note_id: &str, revision: u32) -> Result<Note> {
-        let path = format!("/v1/notes/{note_id}");
+        let path = format!("/v1/notes/{}", crate::client::seg(note_id)?);
         let query: Vec<(&str, String)> = vec![("revision", revision.to_string())];
         self.request::<Note, ()>(
             EndpointKey::NotesGetRevision,
@@ -104,13 +103,13 @@ impl Client {
         if let Some(c) = cursor {
             query.push(("cursor", c.to_string()));
         }
-        let path = format!("/v1/notes/{note_id}/revisions");
+        let path = format!("/v1/notes/{}/revisions", crate::client::seg(note_id)?);
         self.request_page(EndpointKey::NotesListRevisions, Method::GET, &path, &query)
             .await
     }
 
     /// `POST /v1/notes` — create a new note. Returns the new `noteId`.
-    /// Rate limit: 3/min, 20/day.
+    /// Rate limit: 3/min, 30/day.
     pub async fn create_note(&self, content: &str, topics: &[String]) -> Result<String> {
         validate_note_input(content, topics)?;
         let body = NoteBody { content, topics };
@@ -131,7 +130,7 @@ impl Client {
     pub async fn update_note(&self, note_id: &str, content: &str, topics: &[String]) -> Result<()> {
         validate_note_input(content, topics)?;
         let body = NoteBody { content, topics };
-        let path = format!("/v1/notes/{note_id}");
+        let path = format!("/v1/notes/{}", crate::client::seg(note_id)?);
         // The spec doesn't document the response shape; ignore it.
         let _: serde_json::Value = self
             .request(
@@ -147,7 +146,7 @@ impl Client {
 
     /// `DELETE /v1/notes/:id` — soft-delete all revisions of a note.
     pub async fn delete_note(&self, note_id: &str) -> Result<()> {
-        let path = format!("/v1/notes/{note_id}");
+        let path = format!("/v1/notes/{}", crate::client::seg(note_id)?);
         self.request_unit(EndpointKey::NotesDelete, Method::DELETE, &path, &[])
             .await
     }
@@ -157,26 +156,13 @@ fn validate_note_input(content: &str, topics: &[String]) -> Result<()> {
     if content.trim().is_empty() {
         return Err(ApiError::Config("note content cannot be empty".into()));
     }
-    if content.chars().count() > MAX_CONTENT_LEN {
+    if crate::types::text_len(content) > MAX_CONTENT_LEN {
         return Err(ApiError::Config(format!(
             "note content exceeds {MAX_CONTENT_LEN} characters"
         )));
     }
-    if topics.len() > MAX_TOPICS {
-        return Err(ApiError::Config(format!(
-            "at most {MAX_TOPICS} topics allowed"
-        )));
-    }
-    for t in topics {
-        if t.chars()
-            .any(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != '_')
-        {
-            return Err(ApiError::Config(format!(
-                "topic {t:?} must be lowercase a-z, 0-9, or underscore"
-            )));
-        }
-    }
-    Ok(())
+    // The entry rule (§ Create Entry), which § Create Note's topics share.
+    crate::entries::validate_topics(topics)
 }
 
 #[derive(Debug, Serialize)]
@@ -185,15 +171,26 @@ struct NoteBody<'a> {
     topics: &'a [String],
 }
 
+/// The note-create reply, undocumented: read as `noteId` or bare `id`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateNoteResponse {
+    #[serde(alias = "id")]
     note_id: String,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_create_reply_decodes_with_either_id_name() {
+        // The create reply is undocumented; read both shapes a server might use.
+        for raw in [r#"{"noteId":"n1"}"#, r#"{"id":"n1"}"#] {
+            let r: CreateNoteResponse = serde_json::from_str(raw).expect(raw);
+            assert_eq!(r.note_id, "n1", "{raw}");
+        }
+    }
 
     #[test]
     fn note_decodes_with_revision() {

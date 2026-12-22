@@ -372,7 +372,7 @@ impl NewProgram {
         if name.is_empty() {
             return Err(ApiError::Config("a program needs a name".into()));
         }
-        if name.chars().count() > MAX_PROGRAM_NAME_LEN {
+        if crate::types::text_len(name) > MAX_PROGRAM_NAME_LEN {
             return Err(ApiError::Config(format!(
                 "program name exceeds {MAX_PROGRAM_NAME_LEN} characters"
             )));
@@ -389,7 +389,7 @@ impl NewProgram {
         if description.is_empty() {
             return Err(ApiError::Config("a program needs a description".into()));
         }
-        if description.chars().count() > MAX_PROGRAM_DESCRIPTION_LEN {
+        if crate::types::text_len(description) > MAX_PROGRAM_DESCRIPTION_LEN {
             return Err(ApiError::Config(format!(
                 "program description exceeds {MAX_PROGRAM_DESCRIPTION_LEN} characters"
             )));
@@ -508,7 +508,7 @@ impl Client {
         program_id: &str,
         release: Option<u32>,
     ) -> Result<ProgramSource> {
-        let path = format!("/v1/programs/{program_id}/source");
+        let path = format!("/v1/programs/{}/source", crate::client::seg(program_id)?);
         let query: Vec<(&str, String)> = match release {
             Some(n) => vec![("release", n.to_string())],
             None => Vec::new(),
@@ -574,7 +574,7 @@ impl Client {
     /// holds against your program count; [`purge_program`](Client::purge_program)
     /// is what does.
     pub async fn recall_program(&self, program_id: &str) -> Result<RecalledProgram> {
-        let path = format!("/v1/programs/{program_id}");
+        let path = format!("/v1/programs/{}", crate::client::seg(program_id)?);
         self.request::<RecalledProgram, ()>(
             EndpointKey::ProgramsRecall,
             Method::DELETE,
@@ -591,7 +591,7 @@ impl Client {
     /// Copies other members installed are unaffected. This is the call that
     /// frees the slot the program holds against your program count.
     pub async fn purge_program(&self, program_id: &str) -> Result<RecalledProgram> {
-        let path = format!("/v1/programs/{program_id}");
+        let path = format!("/v1/programs/{}", crate::client::seg(program_id)?);
         self.request::<RecalledProgram, ()>(
             EndpointKey::ProgramsRecall,
             Method::DELETE,

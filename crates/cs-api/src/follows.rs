@@ -56,9 +56,13 @@ struct FollowBody<'a> {
     followed_id: &'a str,
 }
 
+/// The follow-create reply. Undocumented beyond § Unfollow's "the follow
+/// document ID returned when you followed", so it is read as `followId`, the
+/// spelling the list cursor and `User` use, as well as bare `id`.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FollowCreated {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", alias = "follow_id")]
     follow_id: String,
 }
 
@@ -105,7 +109,7 @@ impl Client {
     /// `DELETE /v1/follows/:id` — unfollow by the document id returned at
     /// follow-time (or surfaced via `User::follow_id`).
     pub async fn unfollow(&self, follow_id: &str) -> Result<()> {
-        let path = format!("/v1/follows/{follow_id}");
+        let path = format!("/v1/follows/{}", crate::client::seg(follow_id)?);
         self.request_unit(EndpointKey::FollowsDelete, Method::DELETE, &path, &[])
             .await
     }
@@ -114,6 +118,21 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_follow_create_reply_decodes_in_camel_case_too() {
+        // § Unfollow: ":id is the follow document ID returned when you
+        // followed". Every other id here is camelCase (`followId` is the list
+        // cursor), so the reply is read that way as well as bare `id`.
+        for raw in [
+            r#"{"followId":"f1"}"#,
+            r#"{"id":"f1"}"#,
+            r#"{"follow_id":"f1"}"#,
+        ] {
+            let f: FollowCreated = serde_json::from_str(raw).expect(raw);
+            assert_eq!(f.follow_id, "f1", "{raw}");
+        }
+    }
 
     #[test]
     fn follows_direction_wire() {

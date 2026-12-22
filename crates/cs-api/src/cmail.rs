@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::client::Client;
 use crate::endpoint::EndpointKey;
+use crate::envelope::Cursor;
 use crate::error::{ApiError, Result};
 use crate::message::{message_len, MessageExtras, MAX_MESSAGE_LEN};
 use crate::rtdb::SseEventKind;
@@ -561,11 +562,11 @@ impl Client {
         if let Some(before) = before {
             query.push(("before", before.to_string()));
         }
-        let path = format!("/v1/cmail/{conversation_id}");
-        let (messages, cursor): (Vec<CmailMessage>, Option<String>) = self
-            .request_page(EndpointKey::CmailRead, Method::GET, &path, &query)
+        let path = format!("/v1/cmail/{}", crate::client::seg(conversation_id)?);
+        let (messages, cursor): (Vec<CmailMessage>, Cursor) = self
+            .request_page_cursor(EndpointKey::CmailRead, Method::GET, &path, &query)
             .await?;
-        let cursor = cursor.or_else(|| next_cursor_fallback(&messages, limit));
+        let cursor = conversation_cursor(cursor, &messages, limit);
         Ok((messages, cursor))
     }
 
@@ -589,7 +590,7 @@ impl Client {
     ) -> Result<CmailSendResponse> {
         validate_cmail_content(content)?;
         let body = SendMessageBody { content };
-        let path = format!("/v1/cmail/{conversation_id}");
+        let path = format!("/v1/cmail/{}", crate::client::seg(conversation_id)?);
         self.request(
             EndpointKey::CmailSend,
             Method::POST,
@@ -618,7 +619,11 @@ impl Client {
         conversation_id: &str,
         message_id: &str,
     ) -> Result<CmailDeleteResponse> {
-        let path = format!("/v1/cmail/{conversation_id}/messages/{message_id}");
+        let path = format!(
+            "/v1/cmail/{}/messages/{}",
+            crate::client::seg(conversation_id)?,
+            crate::client::seg(message_id)?
+        );
         self.request::<CmailDeleteResponse, ()>(
             EndpointKey::CmailDeleteMessage,
             Method::DELETE,
@@ -631,7 +636,7 @@ impl Client {
 
     /// `POST /v1/cmail/:conversationId/read` — reset your unread count.
     pub async fn mark_cmail_read(&self, conversation_id: &str) -> Result<()> {
-        let path = format!("/v1/cmail/{conversation_id}/read");
+        let path = format!("/v1/cmail/{}/read", crate::client::seg(conversation_id)?);
         self.request_unit(EndpointKey::CmailMarkRead, Method::POST, &path, &[])
             .await
     }
@@ -651,7 +656,7 @@ impl Client {
     /// Rate-limited per conversation as well as overall, so the
     /// `conversationId` is passed as the limiter scope.
     pub async fn set_cmail_typing(&self, conversation_id: &str) -> Result<CmailTypingResponse> {
-        let path = format!("/v1/cmail/{conversation_id}/typing");
+        let path = format!("/v1/cmail/{}/typing", crate::client::seg(conversation_id)?);
         self.request_scoped(
             EndpointKey::CmailTyping,
             Some(conversation_id),
@@ -672,7 +677,7 @@ impl Client {
     /// The response body is only `{ conversationId, ok }`, which tells the
     /// caller nothing it does not already know, so it is discarded.
     pub async fn clear_cmail_typing(&self, conversation_id: &str) -> Result<()> {
-        let path = format!("/v1/cmail/{conversation_id}/typing");
+        let path = format!("/v1/cmail/{}/typing", crate::client::seg(conversation_id)?);
         self.request_unit_scoped(
             EndpointKey::CmailTyping,
             Some(conversation_id),
@@ -692,7 +697,7 @@ impl Client {
     /// [`cmail_presence_updates_from_rtdb_event`]. This endpoint is unscoped: unlike the
     /// two writes, its budget has no per-conversation dimension.
     pub async fn read_cmail_typing(&self, conversation_id: &str) -> Result<CmailTypingStatus> {
-        let path = format!("/v1/cmail/{conversation_id}/typing");
+        let path = format!("/v1/cmail/{}/typing", crate::client::seg(conversation_id)?);
         self.request(
             EndpointKey::CmailTypingRead,
             Method::GET,
@@ -701,6 +706,17 @@ impl Client {
             None::<&()>,
         )
         .await
+    }
+}
+
+/// The next-page cursor for a conversation read: the server's when it sent
+/// one, none when it said `null` (the end of history, however full the last
+/// page), and a guess from a full page only when it sent no cursor at all.
+fn conversation_cursor(cursor: Cursor, messages: &[CmailMessage], limit: u32) -> Option<String> {
+    match cursor {
+        Cursor::Next(c) => Some(c),
+        Cursor::Null => None,
+        Cursor::Absent => next_cursor_fallback(messages, limit),
     }
 }
 
@@ -999,6 +1015,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_null_cursor_ends_conversation_history() {
+        let full: Vec<CmailMessage> = (1..=2)
+            .map(|t| CmailMessage {
+                timestamp: t * 1_000,
+                ..CmailMessage::default()
+            })
+            .collect();
+        assert_eq!(conversation_cursor(Cursor::Null, &full, 2), None);
+        assert_eq!(
+            conversation_cursor(Cursor::Absent, &full, 2).as_deref(),
+            Some("1000"),
+            "only a missing cursor is guessed"
+        );
+        assert_eq!(
+            conversation_cursor(Cursor::Next("900".into()), &full, 2).as_deref(),
+            Some("900")
+        );
+    }
 
     #[test]
     fn a_deleted_correspondent_is_marked_and_has_no_profile_to_open() {

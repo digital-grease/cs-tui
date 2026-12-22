@@ -25,7 +25,8 @@ use crate::error::{ApiError, Result};
 use crate::events::{validate_event, without_events_topic, Event};
 use crate::profile_patch::Patch;
 use crate::types::{
-    validate_flag_reason, validate_write_attachments, Attachment, Entry, FlagBody, FlagResponse,
+    text_len, validate_flag_reason, validate_write_attachments, Attachment, Entry, FlagBody,
+    FlagResponse,
 };
 
 const MAX_CONTENT_LEN: usize = 32_768;
@@ -87,7 +88,7 @@ impl Client {
 
     /// `GET /v1/posts/:id` — fetch a single entry.
     pub async fn get_entry(&self, post_id: &str) -> Result<Entry> {
-        let path = format!("/v1/posts/{post_id}");
+        let path = format!("/v1/posts/{}", crate::client::seg(post_id)?);
         self.request::<Entry, ()>(EndpointKey::EntriesGet, Method::GET, &path, &[], None)
             .await
     }
@@ -163,10 +164,10 @@ impl Client {
         if let Patch::Set(event) = &edit.event {
             // Whether a past start is allowed depends on whether it changed,
             // which only the caller can tell; it checks that one rule.
-            validate_event(event, None)?;
+            validate_event(&event.trimmed(), None)?;
         }
         let edit = edit.normalized();
-        let path = format!("/v1/posts/{post_id}");
+        let path = format!("/v1/posts/{}", crate::client::seg(post_id)?);
         let r: EditEntryResponse = self
             .request(
                 EndpointKey::EntriesEdit,
@@ -181,7 +182,7 @@ impl Client {
 
     /// `DELETE /v1/posts/:id` — soft-delete an entry. Only the author can.
     pub async fn delete_entry(&self, post_id: &str) -> Result<()> {
-        let path = format!("/v1/posts/{post_id}");
+        let path = format!("/v1/posts/{}", crate::client::seg(post_id)?);
         self.request_unit(EndpointKey::EntriesDelete, Method::DELETE, &path, &[])
             .await
     }
@@ -200,7 +201,7 @@ impl Client {
     pub async fn flag_entry(&self, post_id: &str, reason: Option<&str>) -> Result<FlagResponse> {
         validate_flag_reason(reason)?;
         let body = FlagBody { reason };
-        let path = format!("/v1/posts/{post_id}/flag");
+        let path = format!("/v1/posts/{}/flag", crate::client::seg(post_id)?);
         self.request(EndpointKey::Flag, Method::POST, &path, &[], Some(&body))
             .await
     }
@@ -209,7 +210,11 @@ impl Client {
     /// per-author URL slug (v0.3.7+). Returns the same shape as `get_entry`;
     /// 404 if no entry matches that `(username, slug)` pair.
     pub async fn get_entry_by_slug(&self, username: &str, slug: &str) -> Result<Entry> {
-        let path = format!("/v1/users/{username}/posts/{slug}");
+        let path = format!(
+            "/v1/users/{}/posts/{}",
+            crate::client::seg(username)?,
+            crate::client::seg(slug)?
+        );
         self.request::<Entry, ()>(
             EndpointKey::UsersGetPostBySlug,
             Method::GET,
@@ -281,7 +286,7 @@ impl NewEntry {
             content_warning: blank_to_none(&self.content_warning),
             attachments: self.attachments.clone(),
             replies_disabled: self.replies_disabled,
-            event: self.event.clone(),
+            event: self.event.as_ref().map(Event::trimmed),
         };
         validate_content_topics(&body.content, &body.topics)?;
         if let Some(cw) = &body.content_warning {
@@ -429,6 +434,9 @@ impl EntryEdit {
         if let Some(topics) = &mut edit.topics {
             *topics = without_events_topic(topics);
         }
+        if let Patch::Set(event) = &mut edit.event {
+            *event = event.trimmed();
+        }
         edit
     }
 
@@ -451,7 +459,7 @@ impl EntryEdit {
 /// Title length check, shared with guild-thread creation. An empty title is
 /// accepted: on an edit it is how a title is removed (v0.8.4 § Edit Entry).
 pub(crate) fn validate_title(title: &str) -> Result<()> {
-    if title.chars().count() > MAX_TITLE_LEN {
+    if text_len(title) > MAX_TITLE_LEN {
         return Err(ApiError::Config(format!(
             "title exceeds {MAX_TITLE_LEN} characters"
         )));
@@ -463,7 +471,7 @@ pub(crate) fn validate_slug(s: &str) -> Result<()> {
     if s.is_empty() {
         return Err(ApiError::Config("slug cannot be empty".into()));
     }
-    if s.chars().count() > MAX_SLUG_LEN {
+    if text_len(s) > MAX_SLUG_LEN {
         return Err(ApiError::Config(format!(
             "slug exceeds {MAX_SLUG_LEN} characters"
         )));
@@ -495,7 +503,7 @@ pub(crate) fn validate_content(content: &str) -> Result<()> {
     if content.trim().is_empty() {
         return Err(ApiError::Config("content cannot be empty".into()));
     }
-    if content.chars().count() > MAX_CONTENT_LEN {
+    if text_len(content) > MAX_CONTENT_LEN {
         return Err(ApiError::Config(format!(
             "content exceeds {MAX_CONTENT_LEN} characters"
         )));
@@ -503,22 +511,22 @@ pub(crate) fn validate_content(content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Topic count and charset check on its own, so an edit that only replaces the
-/// topic list does not have to re-send the content to validate it.
-pub(crate) fn validate_topics(topics: &[String]) -> Result<()> {
+/// The topic rules § Create Entry states, on their own: "max 3, must be
+/// lowercase". Shared by entries, guild threads and notes, and by the compose
+/// screen, so the form and the request cannot disagree.
+///
+/// Only what the spec says is checked. This used to allow `[a-z0-9_]` alone,
+/// a rule of the client's own that refused `hip-hop` and `café` and, worse,
+/// locked the edit of any post that already carried such a topic. Anything the
+/// server dislikes beyond case surfaces as its own error.
+pub fn validate_topics(topics: &[String]) -> Result<()> {
     if topics.len() > MAX_TOPICS {
         return Err(ApiError::Config(format!(
             "at most {MAX_TOPICS} topics allowed"
         )));
     }
-    for t in topics {
-        if t.chars()
-            .any(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != '_')
-        {
-            return Err(ApiError::Config(format!(
-                "topic {t:?} must be lowercase a-z, 0-9, or underscore"
-            )));
-        }
+    if let Some(t) = topics.iter().find(|t| t.chars().any(char::is_uppercase)) {
+        return Err(ApiError::Config(format!("topic {t:?} must be lowercase")));
     }
     Ok(())
 }
@@ -532,7 +540,7 @@ pub(crate) fn validate_topics(topics: &[String]) -> Result<()> {
 /// the unit count is never the smaller, so this cannot pass a warning the
 /// server's own count would refuse.
 pub fn validate_content_warning(cw: &str) -> Result<()> {
-    if cw.encode_utf16().count() > MAX_CONTENT_WARNING_LEN {
+    if text_len(cw) > MAX_CONTENT_WARNING_LEN {
         return Err(ApiError::Config(format!(
             "content warning exceeds {MAX_CONTENT_WARNING_LEN} characters"
         )));
@@ -608,6 +616,19 @@ pub fn normalize_genre(genre: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_limit_counts_utf16_units_so_emoji_count_twice() {
+        // 51 rockets: 51 characters, 102 UTF-16 units. Under the 100-character
+        // title limit by one reading, over it by the one a JavaScript server
+        // uses, so it is refused before it costs a create token.
+        let rockets = "\u{1F680}".repeat(51);
+        assert_eq!(crate::types::text_len(&rockets), 102);
+        assert!(validate_title(&rockets).is_err());
+        assert!(validate_title(&"\u{1F680}".repeat(50)).is_ok());
+        assert!(validate_content(&"\u{1F680}".repeat(16_385)).is_err());
+        assert!(validate_content(&"\u{1F680}".repeat(16_384)).is_ok());
+    }
 
     #[test]
     fn the_feed_query_asks_for_audio_only_on_the_jukebox() {
@@ -794,9 +815,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_accepts_lowercase_underscore_topic() {
-        let topics = vec!["retro_music".into(), "linux".into(), "2026".into()];
+    fn validate_accepts_any_lowercase_topic() {
+        // § Create Entry: "must be lowercase", and nothing more.
+        let topics = vec!["retro_music".into(), "hip-hop".into(), "café".into()];
         assert!(validate_content_topics("ok", &topics).is_ok());
+        assert!(validate_topics(&["sci-fi".into(), "2026".into()]).is_ok());
+        assert!(validate_topics(&["Café".into()]).is_err());
     }
 
     #[test]
@@ -861,11 +885,13 @@ mod tests {
             is_public: Some(true),
             is_nsfw: Some(false),
             content_warning: Some("spiders".into()),
-            attachments: Some(vec![Attachment::Image {
-                src: "https://x/y.png".into(),
-                width: 640,
-                height: 480,
-            }]),
+            // § Edit Entry: "Audio only", so the one kind an edit can send.
+            attachments: Some(vec![Attachment::audio(
+                "https://youtu.be/abc",
+                "Artist",
+                "Title",
+                "synthwave",
+            )]),
             event: Patch::Clear,
         };
         let v: serde_json::Value = serde_json::to_value(&edit).unwrap();
@@ -876,8 +902,9 @@ mod tests {
         assert_eq!(v["isPublic"], true);
         assert_eq!(v["isNSFW"], false);
         assert_eq!(v["contentWarning"], "spiders");
-        assert_eq!(v["attachments"][0]["type"], "image");
-        assert_eq!(v["attachments"][0]["src"], "https://x/y.png");
+        assert_eq!(v["attachments"][0]["type"], "audio");
+        assert_eq!(v["attachments"][0]["src"], "https://youtu.be/abc");
+        assert!(validate_write_attachments(edit.attachments.as_deref().unwrap()).is_ok());
     }
 
     #[test]

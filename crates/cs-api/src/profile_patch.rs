@@ -102,12 +102,12 @@ impl ProfileUpdate {
     /// Returns `Err(message)` describing the first violation, or `Ok(())`.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if let Patch::Set(s) = &self.bio {
-            if s.chars().count() > 640 {
+            if crate::types::text_len(s) > 640 {
                 return Err("bio must be ≤640 characters".into());
             }
         }
         if let Patch::Set(s) = &self.display_name {
-            if s.chars().count() > 64 {
+            if crate::types::text_len(s) > 64 {
                 return Err("displayName must be ≤64 characters".into());
             }
         }
@@ -115,21 +115,20 @@ impl ProfileUpdate {
             if !(s.starts_with("http://") || s.starts_with("https://")) {
                 return Err("websiteUrl must start with http:// or https://".into());
             }
-            // Characters, not bytes: § Content Limits says "2,048 chars", and
-            // every other length check in this file counts the same way. A URL
-            // with a non-ASCII path was refused locally while being inside the
-            // documented limit.
-            if s.chars().count() > 2048 {
+            // Measured in UTF-16 units, as every limit in the crate is (see
+            // `text_len`), not in bytes: a URL with a non-ASCII path was once
+            // refused locally while inside the documented "2,048 chars".
+            if crate::types::text_len(s) > 2048 {
                 return Err("websiteUrl must be ≤2048 characters".into());
             }
         }
         if let Patch::Set(s) = &self.website_name {
-            if s.chars().count() > 64 {
+            if crate::types::text_len(s) > 64 {
                 return Err("websiteName must be ≤64 characters".into());
             }
         }
         if let Patch::Set(s) = &self.location_name {
-            if s.chars().count() > 64 {
+            if crate::types::text_len(s) > 64 {
                 return Err("locationName must be ≤64 characters".into());
             }
         }
@@ -143,11 +142,17 @@ impl ProfileUpdate {
                 return Err("locationLongitude must be between -180 and 180".into());
             }
         }
-        // Lat/lng must be sent together when setting.
+        // Lat/lng travel together: set both, or clear both ("`null` to clear
+        // (requires locationLongitude)", and the reverse).
         let lat_set = matches!(self.location_latitude, Patch::Set(_));
         let lng_set = matches!(self.location_longitude, Patch::Set(_));
         if lat_set ^ lng_set {
             return Err("locationLatitude and locationLongitude must be set together".into());
+        }
+        let lat_clear = matches!(self.location_latitude, Patch::Clear);
+        let lng_clear = matches!(self.location_longitude, Patch::Clear);
+        if lat_clear ^ lng_clear {
+            return Err("locationLatitude and locationLongitude must be cleared together".into());
         }
         Ok(())
     }
@@ -231,7 +236,7 @@ mod tests {
 
     #[test]
     fn bio_length_validated() {
-        // v0.4 caps bio at 640 chars.
+        // § Content Limits: bio is 640 chars.
         let ok = ProfileUpdate {
             bio: Patch::Set("x".repeat(640)),
             ..Default::default()

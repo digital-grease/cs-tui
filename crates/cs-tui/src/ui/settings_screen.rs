@@ -92,21 +92,22 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "notif.bookmark",
         label: "notify on bookmark",
-        kind: FieldKind::Bool { default_on: false },
+        kind: FieldKind::Bool { default_on: true },
     },
     FieldSpec {
         key: "notif.reply",
         label: "notify on reply",
-        kind: FieldKind::Bool { default_on: false },
+        kind: FieldKind::Bool { default_on: true },
     },
     FieldSpec {
         key: "notif.poke",
         label: "notify on poke",
-        kind: FieldKind::Bool { default_on: false },
+        kind: FieldKind::Bool { default_on: true },
     },
     // v0.9.8 § Event notifications: "Each type can be switched off under
-    // `notifications`". Something that can be switched off is on until it is,
-    // so these four default on.
+    // `notifications`", and § List Notifications drops only the types
+    // "switched off under `notifications`". Something that can be switched
+    // off is on until it is, so every notification row defaults on.
     FieldSpec {
         key: "notif.event_starting",
         label: "notify when an event I'm attending starts",
@@ -724,7 +725,8 @@ mod tests {
         s.handle_key(key(KeyCode::Char(' '), KeyModifiers::empty()));
         let update = s.build_update();
         assert!(update.notifications.is_some());
-        assert_eq!(update.notifications.unwrap().bookmark, Some(true));
+        // Unset reads as on, so the first press switches it off.
+        assert_eq!(update.notifications.unwrap().bookmark, Some(false));
     }
 
     #[test]

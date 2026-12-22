@@ -301,11 +301,19 @@ pub enum BgEvent {
         result: Result<Box<CmailTypingResponse>, String>,
     },
     CmailStarted(Result<CmailConversation, String>),
+    /// The debounce after live mail arrived in the open thread has run out:
+    /// mark it read if it is still the one open.
+    CmailReadDue {
+        conversation_id: String,
+        epoch: u64,
+    },
     CmailSent {
         conversation_id: String,
         /// The sent text, to correlate the result with its optimistic entry.
         content: String,
-        result: Result<(), String>,
+        /// `Ok(Some(reply))` when the server answered a command inline
+        /// instead of posting (`/help`).
+        result: Result<Option<String>, String>,
     },
     CircRooms(Result<Vec<CircRoom>, String>),
     CircMessages {
@@ -369,6 +377,9 @@ pub enum BgEvent {
         room_id: String,
         message_id: String,
         result: Result<(), String>,
+        /// The server said it was already deleted (`409`): the tombstone is
+        /// right whatever this client held.
+        already_deleted: bool,
     },
     /// Result of deleting one of the reader's own C-Mail messages (v0.9.8
     /// § Delete a Message). `Err` carries the line to show.
@@ -616,7 +627,9 @@ pub enum BgEvent {
     NotesMore(Result<(Vec<Note>, Option<String>), String>),
     NoteRevisions {
         note_id: String,
-        result: Result<Vec<NoteRevision>, String>,
+        /// A later page (`true`) or the first (`false`).
+        more: bool,
+        result: Result<(Vec<NoteRevision>, Option<String>), String>,
     },
     NoteCreated(Result<String, String>),
     NoteUpdated(Result<String, String>),
@@ -1070,6 +1083,10 @@ enum Action {
     JournalMore {
         cursor: Option<String>,
     },
+    JournalMoreRevisions {
+        note_id: String,
+        cursor: String,
+    },
     JournalShowRevisions {
         note_id: String,
     },
@@ -1182,6 +1199,10 @@ pub struct App {
     /// prior conversation's stream aborts and any late events it emits are
     /// discarded instead of leaking into the newly-open thread.
     cmail_stream_epoch: Arc<AtomicU64>,
+    /// A mark-read already scheduled for the open conversation, so a lively
+    /// thread costs one `POST /read` per [`CMAIL_READ_DEBOUNCE`] rather than
+    /// one per message.
+    cmail_read_due: bool,
     /// Generation counter for the live cIRC room stream (mirrors
     /// `cmail_stream_epoch`). It also governs the room's presence stream and
     /// its heartbeat, so leaving the room stops all four tasks at once.
@@ -1412,6 +1433,7 @@ impl App {
             feed_poller_started: false,
             cmail_poller_started: false,
             cmail_stream_epoch: Arc::new(AtomicU64::new(0)),
+            cmail_read_due: false,
             circ_stream_epoch: Arc::new(AtomicU64::new(0)),
             parked_circ: None,
             live_circ_room: None,
@@ -2394,6 +2416,9 @@ impl App {
                 JournalIntent::ShowRevisions { note_id } => {
                     Action::JournalShowRevisions { note_id }
                 }
+                JournalIntent::MoreRevisions { note_id, cursor } => {
+                    Action::JournalMoreRevisions { note_id, cursor }
+                }
                 JournalIntent::HideRevisions => {
                     // The screen already toggled `mode` back to Current; no spawn needed.
                     Action::None
@@ -2887,7 +2912,11 @@ impl App {
             && key.code == KeyCode::Char('g')
             && key.modifiers.contains(KeyModifiers::CONTROL)
         {
-            self.spawn_resend_verification();
+            // 1/min, 5/hour (§ Resend Verification Email): a press the limiter
+            // would hold must not send itself later, logged out or not.
+            if !self.refuse_if_rate_limited(EndpointKey::AuthResendVerification, "resending") {
+                self.spawn_resend_verification();
+            }
             return;
         }
 
@@ -3189,6 +3218,9 @@ impl App {
                 if self.block_write_if_offline() {
                     return;
                 }
+                if self.refuse_if_rate_limited(EndpointKey::Flag, "reporting") {
+                    return;
+                }
                 self.spawn_circ_flag_message(room_id, message_id, reason);
             }
             Action::CircMuteUser { room_id, username } => {
@@ -3197,7 +3229,16 @@ impl App {
                 }
                 self.spawn_circ_mute_user(room_id, username);
             }
-            Action::SearchRun { query } => self.spawn_search(query),
+            Action::SearchRun { query } => {
+                // § Search: 30/min, 60/hour, 200/day, on a quota the whole
+                // site shares. A search the limiter would hold for an hour must
+                // not run itself an hour later.
+                if self.refuse_if_rate_limited(EndpointKey::Search, "searching") {
+                    self.handle_bg_event(BgEvent::SearchResults(Err("rate limited".to_string())));
+                    return;
+                }
+                self.spawn_search(query);
+            }
             Action::ProgramsReload { query } => self.spawn_programs(*query, None),
             Action::ProgramsMore { query, before } => {
                 self.spawn_programs(*query, Some(before));
@@ -3240,7 +3281,9 @@ impl App {
             Action::BookmarksRefresh => self.spawn_bookmarks_initial(),
             Action::BookmarksMore { cursor } => self.spawn_bookmarks_more(cursor),
             Action::BookmarkRemove { bookmark_id } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::BookmarksDelete, "removing")
+                {
                     return;
                 }
                 if let Screen::Bookmarks(s) = &mut self.screen {
@@ -3422,10 +3465,28 @@ impl App {
                     }
                 }
                 let target = self.current_profile_target();
+                // Same rule as `ProfileSelectTab`: § List Followers reads a
+                // missing `userId` as your own, so someone else's lists wait
+                // for their profile. Refreshing there re-reads the profile
+                // instead, whose arrival fetches the open tab (see
+                // `ProfileUser`); before, `r` on a profile that had failed to
+                // load put your own followers under their name.
+                if tab_waits_for_user_id(tab, user_id.as_deref(), &target) {
+                    if let Screen::Profile(s) = &mut self.screen {
+                        s.loading_user = true;
+                    }
+                    self.spawn_profile_tab_fetch(ProfileTab::Info, username, None, None, target);
+                    return;
+                }
                 self.spawn_profile_tab_fetch(tab, username, user_id, None, target);
             }
             Action::ProfileToggleFollow { user_id, follow_id } => {
-                if self.block_write_if_offline() {
+                let key = if follow_id.is_some() {
+                    EndpointKey::FollowsDelete
+                } else {
+                    EndpointKey::FollowsCreate
+                };
+                if self.block_write_if_offline() || self.refuse_if_rate_limited(key, "following") {
                     return;
                 }
                 if let Screen::Profile(s) = &mut self.screen {
@@ -3454,6 +3515,10 @@ impl App {
                 }
             }
             Action::SubmitEditProfile { update } => {
+                if self.refuse_if_rate_limited(EndpointKey::UsersUpdateMe, "saving") {
+                    self.handle_bg_event(BgEvent::ProfileUpdated(Err("rate limited".to_string())));
+                    return;
+                }
                 self.spawn_update_own_profile(*update);
             }
             Action::PinPost { post_id, pin } => {
@@ -3517,13 +3582,17 @@ impl App {
             }
             Action::PlayPressed { track } => self.play_pressed(track),
             Action::BookmarkPost { post_id } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::BookmarksCreate, "bookmarking")
+                {
                     return;
                 }
                 self.spawn_bookmark_post(post_id);
             }
             Action::BookmarkReply { reply_id } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::BookmarksCreate, "bookmarking")
+                {
                     return;
                 }
                 self.spawn_bookmark_reply(reply_id);
@@ -3544,7 +3613,12 @@ impl App {
                 self.spawn_attendees(post_id, cursor);
             }
             Action::SetThreadWatch { post_id, watch } => {
-                if self.block_write_if_offline() {
+                let key = if watch {
+                    EndpointKey::WatchCreate
+                } else {
+                    EndpointKey::WatchDelete
+                };
+                if self.block_write_if_offline() || self.refuse_if_rate_limited(key, "watching") {
                     return;
                 }
                 // Optimistically reflect the new state; the toggle result
@@ -3600,13 +3674,17 @@ impl App {
                 self.start_reply_edit(&reply).await;
             }
             Action::FlagEntry { post_id, reason } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::Flag, "reporting")
+                {
                     return;
                 }
                 self.spawn_flag_entry(post_id, reason);
             }
             Action::FlagReply { reply_id, reason } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::Flag, "reporting")
+                {
                     return;
                 }
                 self.spawn_flag_reply(reply_id, reason);
@@ -3648,7 +3726,10 @@ impl App {
                 if let Screen::Journal(s) = &mut self.screen {
                     s.loading_revisions = true;
                 }
-                self.spawn_note_revisions(note_id);
+                self.spawn_note_revisions(note_id, None);
+            }
+            Action::JournalMoreRevisions { note_id, cursor } => {
+                self.spawn_note_revisions(note_id, Some(cursor));
             }
             Action::DeleteNote { note_id } => {
                 // Before the optimistic removal, like every other write.
@@ -3661,6 +3742,10 @@ impl App {
                 self.spawn_delete_note(note_id);
             }
             Action::SettingsSubmit { update } => {
+                if self.refuse_if_rate_limited(EndpointKey::SettingsUpdate, "saving") {
+                    self.handle_bg_event(BgEvent::SettingsSaved(Err("rate limited".to_string())));
+                    return;
+                }
                 self.spawn_settings_save(*update);
             }
             Action::GuildsRefresh => self.spawn_guilds_initial(),
@@ -3697,9 +3782,30 @@ impl App {
             Action::GuildLoadMore { slug, tab, cursor } => {
                 self.spawn_guild_tab_more(&slug, tab, cursor)
             }
-            Action::GuildJoin { slug } => self.spawn_guild_join(slug),
-            Action::GuildPromote { slug } => self.spawn_guild_promote(slug),
-            Action::GuildLeave { slug } => self.spawn_guild_leave(slug),
+            Action::GuildJoin { slug } => {
+                if self.refuse_if_rate_limited(EndpointKey::GuildsJoin, "joining") {
+                    let result = Err("rate limited".to_string());
+                    self.handle_bg_event(BgEvent::GuildJoined { slug, result });
+                    return;
+                }
+                self.spawn_guild_join(slug);
+            }
+            Action::GuildPromote { slug } => {
+                if self.refuse_if_rate_limited(EndpointKey::GuildsPromote, "switching") {
+                    let result = Err("rate limited".to_string());
+                    self.handle_bg_event(BgEvent::GuildPromoted { slug, result });
+                    return;
+                }
+                self.spawn_guild_promote(slug);
+            }
+            Action::GuildLeave { slug } => {
+                if self.refuse_if_rate_limited(EndpointKey::GuildsLeave, "leaving") {
+                    let result = Err("rate limited".to_string());
+                    self.handle_bg_event(BgEvent::GuildLeft { slug, result });
+                    return;
+                }
+                self.spawn_guild_leave(slug);
+            }
             Action::GuildComposeThread { slug } => {
                 self.start_compose(ComposeKind::GuildThread { guild_slug: slug }, String::new())
                     .await;
@@ -3718,6 +3824,12 @@ impl App {
                 };
                 if let Err(e) = session.save() {
                     tracing::warn!(error = %e, "session save failed");
+                }
+                // Rate limits are per account: another account's spent
+                // budgets must not hold this one back. The same account keeps
+                // them, since the server is still counting its requests.
+                if !self.last_email.trim().eq_ignore_ascii_case(email.trim()) {
+                    self.client.reset_rate_limits();
                 }
                 self.last_email = email;
                 self.offline = false;
@@ -3850,9 +3962,35 @@ impl App {
                 // Drop events from a superseded stream (the user has since opened a
                 // different conversation or left C-Mail).
                 if epoch == self.cmail_stream_epoch.load(Ordering::SeqCst) {
-                    if let Screen::Cmail(s) = &mut self.screen {
-                        s.apply_live_updates(&conversation_id, updates);
+                    let incoming = match &mut self.screen {
+                        Screen::Cmail(s) => s.apply_live_updates(&conversation_id, updates),
+                        _ => false,
+                    };
+                    // The reader is looking at the thread, so what just arrived
+                    // is read; otherwise the badge counts mail on screen.
+                    if incoming && !self.cmail_read_due {
+                        self.cmail_read_due = true;
+                        let tx = self.bg_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(CMAIL_READ_DEBOUNCE).await;
+                            let _ = tx.send(BgEvent::CmailReadDue {
+                                conversation_id,
+                                epoch,
+                            });
+                        });
                     }
+                }
+            }
+            BgEvent::CmailReadDue {
+                conversation_id,
+                epoch,
+            } => {
+                self.cmail_read_due = false;
+                let still_open = epoch == self.cmail_stream_epoch.load(Ordering::SeqCst)
+                    && matches!(&self.screen, Screen::Cmail(s)
+                        if s.open_conversation_id() == Some(conversation_id.as_str()));
+                if still_open {
+                    self.spawn_cmail_mark_read(conversation_id);
                 }
             }
             BgEvent::CmailTypingLive {
@@ -3915,7 +4053,10 @@ impl App {
                 result,
             } => {
                 let reload = if let Screen::Cmail(s) = &mut self.screen {
-                    s.finish_send(&conversation_id, &content, result)
+                    if let Ok(Some(reply)) = &result {
+                        s.show_notice(&conversation_id, reply);
+                    }
+                    s.finish_send(&conversation_id, &content, result.map(|_| ()))
                 } else {
                     false
                 };
@@ -4015,15 +4156,18 @@ impl App {
                 room_id,
                 message_id,
                 result,
-            } => match result {
-                Ok(()) => {
+                already_deleted,
+            } => {
+                if result.is_ok() || already_deleted {
                     if let Screen::Circ(s) = &mut self.screen {
                         s.apply_deleted(&room_id, &message_id);
                     }
-                    self.toast = Some(Toast::confirmation("message deleted"));
                 }
-                Err(msg) => self.warn_toast_unless_signalled(&first_line(&msg)),
-            },
+                match result {
+                    Ok(()) => self.toast = Some(Toast::confirmation("message deleted")),
+                    Err(msg) => self.warn_toast_unless_signalled(&first_line(&msg)),
+                }
+            }
             BgEvent::CmailMessageDeleted {
                 conversation_id,
                 message_id,
@@ -4758,10 +4902,15 @@ impl App {
                     if matches!(self.screen, Screen::Compose(_)) {
                         self.pop_screen();
                     }
-                    // If the underlying screen is a PostDetail, refresh replies.
+                    // If the underlying screen is a PostDetail, refresh replies,
+                    // and the watch indicator with them: § Create Reply
+                    // auto-watches the thread (unless `autoWatchOnReply` is
+                    // off, which only the server knows), so `w` must not keep
+                    // offering to watch what the reply just watched.
                     if let Screen::PostDetail(d) = &self.screen {
                         let post_id = d.entry.post_id.clone();
                         self.spawn_detail_replies_initial(&post_id);
+                        self.spawn_watch_status(&post_id);
                     }
                 }
                 Err(msg) => {
@@ -4901,9 +5050,13 @@ impl App {
                     s.apply_more(result);
                 }
             }
-            BgEvent::NoteRevisions { note_id, result } => {
+            BgEvent::NoteRevisions {
+                note_id,
+                more,
+                result,
+            } => {
                 if let Screen::Journal(s) = &mut self.screen {
-                    s.apply_revisions(note_id, result);
+                    s.apply_revisions(note_id, result, more);
                 }
             }
             BgEvent::NoteCreated(result) => match result {
@@ -4967,9 +5120,14 @@ impl App {
                     if let Some(on) = s.color_nicknames {
                         self.apply_nick_colors(on);
                     }
+                    // Not applied to the screen: an undocumented reply that
+                    // carries only some fields would put every other row back
+                    // to its default, and the next toggle would be computed
+                    // from the wrong value. The screen keeps what the reader
+                    // set, and the settings are re-read (an unlimited GET).
                     if let Screen::Settings(screen) = &mut self.screen {
-                        screen.apply_loaded(Ok(s));
                         screen.finish_submit(Ok(()));
+                        self.spawn_settings_load();
                     }
                 }
                 Err(msg) => {
@@ -5582,18 +5740,25 @@ impl App {
     fn apply_refreshed_entry(&mut self, post_id: &str, fresh: Entry) {
         self.shuffle_pool.harvest(std::slice::from_ref(&fresh));
         let mut refetch = false;
-        match &mut self.screen {
-            Screen::PostDetail(s) if s.entry.post_id == post_id => refetch = s.replace_entry(fresh),
-            Screen::Feed(s) => {
-                s.apply_edited_entry(&fresh);
+        // Every screen holding the entry, not only the top one: an edit made
+        // from post detail leaves the feed it was opened from underneath, and
+        // that row must not keep the old event, warning or text.
+        for screen in std::iter::once(&mut self.screen).chain(self.back_stack.iter_mut()) {
+            match screen {
+                Screen::PostDetail(s) if s.entry.post_id == post_id => {
+                    refetch |= s.replace_entry(fresh.clone());
+                }
+                Screen::Feed(s) => {
+                    s.apply_edited_entry(&fresh);
+                }
+                Screen::TopicFeed(s) => {
+                    s.apply_edited_entry(&fresh);
+                }
+                Screen::Profile(s) => {
+                    s.apply_edited_entry(fresh.clone());
+                }
+                _ => {}
             }
-            Screen::TopicFeed(s) => {
-                s.apply_edited_entry(&fresh);
-            }
-            Screen::Profile(s) => {
-                s.apply_edited_entry(fresh);
-            }
-            _ => {}
         }
         // The fresh copy may show an image the old one did not, a lifted
         // content warning included. A no-op off post detail.
@@ -6077,12 +6242,7 @@ impl App {
                 .login(&email, &password)
                 .await
                 .map(|_| email)
-                .map_err(|e| match e.account_status() {
-                    // On login a pending deletion means signing in failed to
-                    // cancel it, which is not what it means anywhere else.
-                    Some(status) => status.login_message().to_string(),
-                    None => note_api_err(&tx, e),
-                });
+                .map_err(|e| login_error_text(&e).unwrap_or_else(|| note_api_err(&tx, e)));
             let _ = tx.send(BgEvent::LoginResult(result));
         });
     }
@@ -6465,9 +6625,17 @@ impl App {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
+            let mut already_deleted = false;
             let result = match client.delete_circ_message(&room_id, &message_id).await {
                 Ok(_) => Ok(()),
                 Err(e) => {
+                    already_deleted = matches!(
+                        e,
+                        ApiError::Api {
+                            code: ErrorCode::Conflict,
+                            ..
+                        }
+                    );
                     let specific = circ_delete_message_error(&e);
                     let fallback = note_api_err(&tx, e);
                     Err(specific.unwrap_or(fallback))
@@ -6477,6 +6645,7 @@ impl App {
                 room_id,
                 message_id,
                 result,
+                already_deleted,
             });
         });
     }
@@ -6912,7 +7081,7 @@ impl App {
             let result = client
                 .send_cmail_message(&conversation_id, &content)
                 .await
-                .map(|_| ())
+                .map(|sent| sent.reply)
                 .map_err(|e| note_api_err(&tx, e));
             let _ = tx.send(BgEvent::CmailSent {
                 conversation_id,
@@ -8207,7 +8376,7 @@ impl App {
                     let result = client
                         .create_reply(&post_id, &content, parent_reply_id.as_deref(), &attachments)
                         .await
-                        .map_err(|e| note_api_err(&tx, e));
+                        .map_err(|e| reply_error_text(&e).unwrap_or_else(|| note_api_err(&tx, e)));
                     let _ = tx.send(BgEvent::ReplyCreated(result));
                 }
                 ComposeKind::NewNote => {
@@ -8337,16 +8506,20 @@ impl App {
         });
     }
 
-    fn spawn_note_revisions(&self, note_id: String) {
+    fn spawn_note_revisions(&self, note_id: String, cursor: Option<String>) {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
+            let more = cursor.is_some();
             let result = client
-                .list_note_revisions(&note_id, None, None)
+                .list_note_revisions(&note_id, cursor.as_deref(), None)
                 .await
-                .map(|(items, _cursor)| items)
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::NoteRevisions { note_id, result });
+            let _ = tx.send(BgEvent::NoteRevisions {
+                note_id,
+                more,
+                result,
+            });
         });
     }
 
@@ -8745,10 +8918,10 @@ async fn cmail_stream_loop(
         let rtdb = match RtdbClient::new(tokens.rtdb_url, tokens.id_token) {
             Ok(c) => c,
             Err(e) => {
-                // Retryable, same as cIRC: a transport error ends this
-                // connection, not the subscription.
-                tracing::debug!(error = %e, "cmail rtdb client build failed; live updates off; reconnecting");
-                break;
+                // Building fails only when the HTTP/TLS stack cannot start,
+                // which no retry changes, so this ends here as cIRC's does.
+                tracing::debug!(error = %e, "cmail rtdb client build failed; live updates off");
+                return;
             }
         };
         let mut rx = match rtdb.subscribe(&path, &params).await {
@@ -8772,16 +8945,18 @@ async fn cmail_stream_loop(
             }
         };
 
-        // The subscription is live again, so the failure budget starts over.
-        // It counted *lifetime* drops before, which with the ladder widened from
-        // token-expiry-only to every close meant six disconnects for the whole
-        // life of the task. An hourly token refresh alone burned one each, so a
-        // long session reached "live updates lost" permanently while the network
-        // was perfectly healthy. Six *consecutive* failures is the intended
-        // meaning.
-        reconnects = 0;
         let mut token_expired = false;
         while let Some(ev) = rx.recv().await {
+            // The failure budget starts over once the stream delivers, which
+            // is what proves it carries (RTDB opens every subscription with a
+            // `put` of the current value). Six *consecutive* failures is the
+            // meaning: counting lifetime drops let an hourly token refresh end
+            // live updates in a long session, and resetting as soon as the
+            // subscribe call returned let a stream that opened and closed at
+            // once retry every second forever, never climbing the ladder.
+            if ev.is_ok() {
+                reconnects = 0;
+            }
             if superseded(&epoch_ref) {
                 return;
             }
@@ -8828,8 +9003,12 @@ async fn cmail_stream_loop(
                     ..
                 }) => {}
                 Err(e) => {
-                    tracing::debug!(error = %e, "cmail rtdb stream error; live updates off");
-                    return;
+                    // A transport error ends this connection, not the
+                    // subscription: back to the ladder, as cIRC does. This used
+                    // to `return`, so one blip ended live updates for the open
+                    // conversation until the reader left it and came back.
+                    tracing::debug!(error = %e, "cmail rtdb stream error; reconnecting");
+                    break;
                 }
             }
         }
@@ -9134,16 +9313,18 @@ async fn circ_stream_loop(
             return;
         }
 
-        // The subscription is live again, so the failure budget starts over.
-        // It counted *lifetime* drops before, which with the ladder widened from
-        // token-expiry-only to every close meant six disconnects for the whole
-        // life of the task. An hourly token refresh alone burned one each, so a
-        // long session reached "live updates lost" permanently while the network
-        // was perfectly healthy. Six *consecutive* failures is the intended
-        // meaning.
-        reconnects = 0;
         let mut token_expired = false;
         while let Some(ev) = rx.recv().await {
+            // The failure budget starts over once the stream delivers, which
+            // is what proves it carries (RTDB opens every subscription with a
+            // `put` of the current value). Six *consecutive* failures is the
+            // meaning: counting lifetime drops let an hourly token refresh end
+            // live updates in a long session, and resetting as soon as the
+            // subscribe call returned let a stream that opened and closed at
+            // once retry every second forever, never climbing the ladder.
+            if ev.is_ok() {
+                reconnects = 0;
+            }
             if superseded(&epoch_ref) {
                 return;
             }
@@ -9296,16 +9477,18 @@ async fn circ_presence_stream_loop(
             }
         };
 
-        // The subscription is live again, so the failure budget starts over.
-        // It counted *lifetime* drops before, which with the ladder widened from
-        // token-expiry-only to every close meant six disconnects for the whole
-        // life of the task. An hourly token refresh alone burned one each, so a
-        // long session reached "live updates lost" permanently while the network
-        // was perfectly healthy. Six *consecutive* failures is the intended
-        // meaning.
-        reconnects = 0;
         let mut token_expired = false;
         while let Some(ev) = rx.recv().await {
+            // The failure budget starts over once the stream delivers, which
+            // is what proves it carries (RTDB opens every subscription with a
+            // `put` of the current value). Six *consecutive* failures is the
+            // meaning: counting lifetime drops let an hourly token refresh end
+            // live updates in a long session, and resetting as soon as the
+            // subscribe call returned let a stream that opened and closed at
+            // once retry every second forever, never climbing the ladder.
+            if ev.is_ok() {
+                reconnects = 0;
+            }
             if superseded(&epoch_ref) {
                 return;
             }
@@ -9463,10 +9646,10 @@ async fn cmail_presence_stream_loop(
         let rtdb = match RtdbClient::new(tokens.rtdb_url, tokens.id_token) {
             Ok(c) => c,
             Err(e) => {
-                // Retryable, same as cIRC: a transport error ends this
-                // connection, not the subscription.
-                tracing::debug!(error = %e, "cmail presence rtdb client build failed; reconnecting");
-                break;
+                // Building fails only when the HTTP/TLS stack cannot start,
+                // which no retry changes, so this ends here as cIRC's does.
+                tracing::debug!(error = %e, "cmail presence rtdb client build failed; live updates off");
+                return;
             }
         };
         let mut rx = match rtdb.subscribe(&path, &[]).await {
@@ -9490,16 +9673,18 @@ async fn cmail_presence_stream_loop(
             }
         };
 
-        // The subscription is live again, so the failure budget starts over.
-        // It counted *lifetime* drops before, which with the ladder widened from
-        // token-expiry-only to every close meant six disconnects for the whole
-        // life of the task. An hourly token refresh alone burned one each, so a
-        // long session reached "live updates lost" permanently while the network
-        // was perfectly healthy. Six *consecutive* failures is the intended
-        // meaning.
-        reconnects = 0;
         let mut token_expired = false;
         while let Some(ev) = rx.recv().await {
+            // The failure budget starts over once the stream delivers, which
+            // is what proves it carries (RTDB opens every subscription with a
+            // `put` of the current value). Six *consecutive* failures is the
+            // meaning: counting lifetime drops let an hourly token refresh end
+            // live updates in a long session, and resetting as soon as the
+            // subscribe call returned let a stream that opened and closed at
+            // once retry every second forever, never climbing the ladder.
+            if ev.is_ok() {
+                reconnects = 0;
+            }
             if superseded(&epoch_ref) {
                 return;
             }
@@ -9539,8 +9724,9 @@ async fn cmail_presence_stream_loop(
                     ..
                 }) => {}
                 Err(e) => {
-                    tracing::debug!(error = %e, "cmail presence stream error; indicator off");
-                    return;
+                    // Retryable for the same reason as the message stream.
+                    tracing::debug!(error = %e, "cmail presence stream error; reconnecting");
+                    break;
                 }
             }
         }
@@ -9608,33 +9794,49 @@ async fn cmail_conversations_stream_loop(client: Client, tx: mpsc::UnboundedSend
             }
         };
 
-        // The subscription is live again, so the failure budget starts over.
-        // It counted *lifetime* drops before, which with the ladder widened from
-        // token-expiry-only to every close meant six disconnects for the whole
-        // life of the task. An hourly token refresh alone burned one each, so a
-        // long session reached "live updates lost" permanently while the network
-        // was perfectly healthy. Six *consecutive* failures is the intended
-        // meaning.
-        reconnects = 0;
         let mut token_expired = false;
         while let Some(ev) = rx.recv().await {
+            // The failure budget starts over once the stream delivers, which
+            // is what proves it carries (RTDB opens every subscription with a
+            // `put` of the current value). Six *consecutive* failures is the
+            // meaning: counting lifetime drops let an hourly token refresh end
+            // live updates in a long session, and resetting as soon as the
+            // subscribe call returned let a stream that opened and closed at
+            // once retry every second forever, never climbing the ladder.
+            if ev.is_ok() {
+                reconnects = 0;
+            }
             match ev {
                 Ok(SseEvent {
                     kind: SseEventKind::Put | SseEventKind::Patch,
                     ..
                 }) => {
-                    // Poke: recompute the authoritative count via REST.
-                    if let Ok(conversations) = client.list_cmail_conversations().await {
-                        let (count, latest_from) = cmail_unread_summary(&conversations);
-                        if tx
-                            .send(BgEvent::CmailUnread { count, latest_from })
-                            .is_err()
-                        {
-                            return;
+                    // Poke: recompute the authoritative count via REST, then
+                    // fold whatever arrived during the pause into at most one
+                    // more. Pausing alone only spaced a burst out: every queued
+                    // event still cost its own list call afterwards.
+                    let drained = loop {
+                        if let Ok(conversations) = client.list_cmail_conversations().await {
+                            let (count, latest_from) = cmail_unread_summary(&conversations);
+                            if tx
+                                .send(BgEvent::CmailUnread { count, latest_from })
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        match drain_pokes(&mut rx) {
+                            Drained::Changed => {}
+                            other => break other,
+                        }
+                    };
+                    match drained {
+                        Drained::Cancelled => return,
+                        // The reconnect opens with a `put`, which refreshes.
+                        Drained::Closed => break,
+                        Drained::Quiet | Drained::Changed => {}
                     }
-                    // Coalesce bursts so a flurry of changes is one refresh.
-                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 Ok(SseEvent {
                     kind: SseEventKind::AuthRevoked,
@@ -9668,6 +9870,59 @@ async fn cmail_conversations_stream_loop(client: Client, tx: mpsc::UnboundedSend
         }
         tokio::time::sleep(reconnect_delay(reconnects)).await;
         let _ = client.refresh().await;
+    }
+}
+
+/// How long live mail waits before the open thread is marked read, so a
+/// burst is one `POST /v1/cmail/:id/read` (60/min) and one list refresh.
+const CMAIL_READ_DEBOUNCE: Duration = Duration::from_secs(3);
+
+/// What [`drain_pokes`] found queued behind a `user_conversations` change.
+#[derive(Debug, PartialEq, Eq)]
+enum Drained {
+    /// Nothing that needs another refresh.
+    Quiet,
+    /// More changes: one more refresh covers them all.
+    Changed,
+    /// The rules refused the path (`cancel`): stop.
+    Cancelled,
+    /// The connection ended (an error, a revoked token, or the channel closed):
+    /// reconnect.
+    Closed,
+}
+
+/// Take everything already queued on the stream without waiting, so a burst
+/// of changes costs one refresh rather than one each.
+fn drain_pokes(rx: &mut mpsc::Receiver<Result<SseEvent, cs_api::rtdb::RtdbError>>) -> Drained {
+    let mut changed = false;
+    loop {
+        match rx.try_recv() {
+            Ok(Ok(SseEvent {
+                kind: SseEventKind::Put | SseEventKind::Patch,
+                ..
+            })) => changed = true,
+            Ok(Ok(SseEvent {
+                kind: SseEventKind::KeepAlive,
+                ..
+            })) => {}
+            Ok(Ok(SseEvent {
+                kind: SseEventKind::Cancel,
+                ..
+            })) => return Drained::Cancelled,
+            Ok(Ok(SseEvent {
+                kind: SseEventKind::AuthRevoked,
+                ..
+            }))
+            | Ok(Err(_))
+            | Err(mpsc::error::TryRecvError::Disconnected) => return Drained::Closed,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                return if changed {
+                    Drained::Changed
+                } else {
+                    Drained::Quiet
+                };
+            }
+        }
     }
 }
 
@@ -9721,6 +9976,39 @@ fn shuffle_hunting(genre: Option<&str>) -> String {
         Some(genre) => format!("shuffle on · finding {genre} tracks…"),
         None => "shuffle on · finding a jukebox post…".to_string(),
     }
+}
+
+/// What a refused reply means (§ Create Reply: "Returns `403` if the entry has
+/// `repliesDisabled`"). The screen that offers replying already hides it on
+/// such an entry, so this covers the entry that turned replies off while the
+/// reply was being written. Account refusals keep the ordinary path.
+fn reply_error_text(e: &ApiError) -> Option<String> {
+    matches!(
+        e,
+        ApiError::Api {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    )
+    .then(|| "replies are turned off on this post".to_string())
+}
+
+/// What a refused login means, for the refusals whose generic wording would
+/// mislead on the login screen. `None` for the rest, which take the ordinary
+/// path.
+///
+/// A login refused with `401` is a wrong email or password; the generic
+/// wording for a 401, "session expired", is about a session the user does not
+/// have yet. An account refusal on login reads differently from one mid-session
+/// (see [`cs_api::AccountStatus::login_message`]).
+fn login_error_text(e: &ApiError) -> Option<String> {
+    if let Some(status) = e.account_status() {
+        return Some(status.login_message().to_string());
+    }
+    if e.is_unauthorized() {
+        return Some("Incorrect email or password.".to_string());
+    }
+    None
 }
 
 /// `text` as a sentence: capitalised, with a full stop. For the reasons the
@@ -10893,6 +11181,165 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_login_says_what_went_wrong() {
+        // The server's 401 for bad credentials decodes to `Unauthorized`,
+        // whose ordinary wording ("session expired") is wrong on this screen.
+        let text = login_error_text(&ApiError::Unauthorized).unwrap();
+        let mut screen = crate::ui::login::LoginScreen::new("a@b".into());
+        screen.finish_submit(Err(text));
+        assert_eq!(
+            screen.error.as_deref(),
+            Some("Incorrect email or password.")
+        );
+
+        let deleting = ApiError::Account {
+            status: cs_api::AccountStatus::DeletionPending,
+            message: String::new(),
+        };
+        assert!(login_error_text(&deleting).unwrap().contains("website"));
+
+        // Everything else takes the ordinary path, and the screen still
+        // recognises the conditions it words itself.
+        let limited = ApiError::RateLimited {
+            retry_after_secs: 30,
+        };
+        assert_eq!(login_error_text(&limited), None);
+        let mut screen = crate::ui::login::LoginScreen::new("a@b".into());
+        screen.finish_submit(Err(limited.user_message()));
+        assert!(screen
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("Too many attempts"));
+    }
+
+    #[tokio::test]
+    async fn a_partial_settings_reply_never_blanks_the_screen() {
+        let mut app = test_app();
+        let mut screen = SettingsScreen::new();
+        screen.apply_loaded(Ok(Settings {
+            hide_images_in_feed: Some(true),
+            ..Settings::default()
+        }));
+        app.screen = Screen::Settings(screen);
+        // § Update Settings documents no reply; this one names nothing.
+        app.handle_bg_event(BgEvent::SettingsSaved(Ok(Settings::default())));
+        let Screen::Settings(s) = &app.screen else {
+            panic!("settings");
+        };
+        assert!(
+            s.bools.contains(&Some(true)),
+            "what the reader saved is still on screen"
+        );
+    }
+
+    #[test]
+    fn a_re_read_entry_reaches_the_feed_under_the_post() {
+        let mut app = test_app();
+        let mut held = test_entry("p1");
+        held.event = Some(cs_api::Event {
+            title: "Party".into(),
+            location: None,
+            link: None,
+            start_at: time::OffsetDateTime::now_utc() + time::Duration::days(2),
+            end_at: None,
+            utc_offset_minutes: 0,
+        });
+        let mut feed = FeedScreen::new();
+        feed.list.apply_initial(Ok((vec![held.clone()], None)));
+        app.screen = Screen::Feed(feed);
+        app.push_screen(Screen::PostDetail(PostDetailScreen::new(held)));
+
+        // The author removed the event; the re-read comes back without it.
+        app.apply_refreshed_entry("p1", test_entry("p1"));
+        app.pop_screen();
+        let Screen::Feed(f) = &app.screen else {
+            panic!("feed");
+        };
+        assert!(
+            f.list.items[0].event.is_none(),
+            "the row drops the old event"
+        );
+    }
+
+    #[test]
+    fn a_refused_reply_says_replies_are_off() {
+        let forbidden = ApiError::Api {
+            code: ErrorCode::Forbidden,
+            message: String::new(),
+            status: 403,
+        };
+        assert_eq!(
+            reply_error_text(&forbidden).as_deref(),
+            Some("replies are turned off on this post")
+        );
+        let account = ApiError::Account {
+            status: cs_api::AccountStatus::Banned,
+            message: String::new(),
+        };
+        assert_eq!(reply_error_text(&account), None);
+    }
+
+    #[tokio::test]
+    async fn an_already_deleted_circ_message_is_tombstoned() {
+        // § Delete Your Message: 409 "already deleted". The message is gone
+        // server-side, so it must not keep showing its text here.
+        let mut app = test_app();
+        app.screen = Screen::Circ(circ_room_screen(
+            "general",
+            vec![circ_message("m1", "neo", "regrettable")],
+        ));
+        app.current_root = Some(RootKind::Circ);
+        app.handle_bg_event(BgEvent::CircMessageDeleted {
+            room_id: "general".into(),
+            message_id: "m1".into(),
+            result: Err("already deleted".into()),
+            already_deleted: true,
+        });
+        let text = render_to_string(&app);
+        assert!(!text.contains("regrettable"), "the body is gone: {text:?}");
+    }
+
+    #[test]
+    fn a_burst_of_conversation_changes_is_drained_at_once() {
+        let event = |kind| {
+            Ok(SseEvent {
+                kind,
+                data: serde_json::Value::Null,
+            })
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        for kind in [
+            SseEventKind::Patch,
+            SseEventKind::KeepAlive,
+            SseEventKind::Put,
+            SseEventKind::Patch,
+        ] {
+            tx.try_send(event(kind)).unwrap();
+        }
+        assert_eq!(
+            drain_pokes(&mut rx),
+            Drained::Changed,
+            "four events, one refresh"
+        );
+        assert_eq!(
+            drain_pokes(&mut rx),
+            Drained::Quiet,
+            "and the queue is empty"
+        );
+
+        tx.try_send(event(SseEventKind::KeepAlive)).unwrap();
+        assert_eq!(drain_pokes(&mut rx), Drained::Quiet);
+        tx.try_send(event(SseEventKind::Patch)).unwrap();
+        tx.try_send(event(SseEventKind::Cancel)).unwrap();
+        assert_eq!(drain_pokes(&mut rx), Drained::Cancelled);
+        tx.try_send(event(SseEventKind::AuthRevoked)).unwrap();
+        assert_eq!(drain_pokes(&mut rx), Drained::Closed);
+        drop(tx);
+        assert_eq!(drain_pokes(&mut rx), Drained::Closed);
+    }
+
+    #[test]
     fn a_sentence_is_capitalised_and_stopped() {
         assert_eq!(
             sentence("your account is banned"),
@@ -11639,6 +12086,7 @@ mod tests {
             room_id: "general".into(),
             message_id: "m1".into(),
             result: Ok(()),
+            already_deleted: false,
         });
 
         let text = render_to_string(&app);
@@ -13160,6 +13608,26 @@ mod tests {
             Action::GuildOpen {
                 slug: "owls".into()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn refreshing_someone_elses_followers_before_their_profile_loads_never_lists_yours() {
+        let mut app = test_app();
+        let mut profile = ProfileScreen::new_for("bob".into());
+        profile.tab = ProfileTab::Followers;
+        profile.loading_user = false; // the profile fetch failed
+        app.screen = Screen::Profile(profile);
+
+        app.handle_terminal_event(key_event(KeyCode::Char('r')))
+            .await;
+
+        let Screen::Profile(s) = &app.screen else {
+            panic!("expected the profile screen");
+        };
+        assert!(
+            s.loading_user,
+            "the profile is re-read, and its arrival fetches the tab"
         );
     }
 

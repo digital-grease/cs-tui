@@ -647,6 +647,18 @@ fn event_name(n: &Notification) -> String {
     }
 }
 
+/// [`with_message_preview`] for a post or reply mention, whose source text
+/// arrives as `postContent` / `replyContent` (§ Notification object).
+fn with_mention_preview(summary: String, n: &Notification) -> String {
+    match n.mention_preview() {
+        Some(text) => format!(
+            "{summary}: {}",
+            super::cmail::one_line_preview(text, MESSAGE_PREVIEW_CHARS)
+        ),
+        None => summary,
+    }
+}
+
 /// One line describing a notification.
 ///
 /// Four types genuinely have no sender (API v0.8.10 § How notifications are
@@ -668,8 +680,8 @@ fn summarize(n: &Notification, actor: &str) -> String {
             let thread = n.thread_author().unwrap_or("a thread");
             format!("@{actor} replied in @{thread}'s thread")
         }
-        ReplyMention => format!("@{actor} mentioned you in a reply"),
-        PostMention => format!("@{actor} mentioned you in a post"),
+        ReplyMention => with_mention_preview(format!("@{actor} mentioned you in a reply"), n),
+        PostMention => with_mention_preview(format!("@{actor} mentioned you in a post"), n),
         ChatMention => with_message_preview(format!("@{actor} mentioned you in chat"), n),
         GraffitiMention => format!("@{actor} mentioned you in graffiti"),
         DmMessage => format!("@{actor} sent you a DM"),

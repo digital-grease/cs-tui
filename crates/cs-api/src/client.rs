@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -16,6 +16,12 @@ use crate::DEFAULT_BASE_URL;
 
 const DEFAULT_USER_AGENT: &str = concat!("cs-tui/", env!("CARGO_PKG_VERSION"));
 const MAX_429_RETRIES: u32 = 3;
+/// The longest `Retry-After` the request layer waits out itself before
+/// retrying. Past this the 429 goes to the caller with its hint.
+const MAX_INLINE_429_WAIT: Duration = Duration::from_secs(5);
+/// How long a `429` with no `Retry-After` holds the endpoint: the shortest
+/// rolling window the spec documents (§ Rate Limits).
+const NO_HINT_429_WAIT: Duration = Duration::from_secs(60);
 /// Cap on image downloads (guards against absurd payloads).
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -141,6 +147,14 @@ impl Client {
     /// (`400`/`403`/`404`) doesn't count against it"). Pass the same `key` and
     /// `scope` the request was made with. A refund with no grant to take back
     /// does nothing, so it can never mint allowance the server never gave.
+    /// Forget every spent rate-limit budget and penalty. Call it when a
+    /// different account signs in: the limits are per account, so the last
+    /// account's budgets would otherwise hold the new one back. Not for the
+    /// same account signing in again, whose requests the server still counts.
+    pub fn reset_rate_limits(&self) {
+        self.inner.limiter.reset();
+    }
+
     pub(crate) fn refund_rate_limit(&self, key: EndpointKey, scope: Option<&str>) {
         self.inner.limiter.refund(key, scope);
     }
@@ -341,10 +355,8 @@ impl Client {
             .await
         {
             Ok(bytes) => Ok(bytes),
+            // `send_raw` has already handed back the refused attempt's grant.
             Err(ApiError::Unauthorized) => {
-                // A 401 is refused before the endpoint's handler runs, so the
-                // server charged nothing and neither should the local mirror.
-                self.refund_rate_limit(key, scope);
                 // No refresh_token? Bubble the original 401, the caller must
                 // re-login.
                 if self.tokens().await.refresh_token.is_empty() {
@@ -354,16 +366,10 @@ impl Client {
                 if let Err(e) = self.refresh().await {
                     return Err(refresh_failure(e));
                 }
-                let retried = self
-                    .send_raw(key, scope, method, path, query, body, true)
-                    .await;
-                if matches!(retried, Err(ApiError::Unauthorized)) {
-                    // The retry drew its own grant and was refused just as
-                    // early as the first attempt, so the server counted it just
-                    // as little. Hand it back before the error goes out.
-                    self.refund_rate_limit(key, scope);
-                }
-                retried
+                // The retry draws its own grant, and `send_raw` hands that back
+                // too if it is refused just as early.
+                self.send_raw(key, scope, method, path, query, body, true)
+                    .await
             }
             Err(e) => Err(e),
         }
@@ -413,8 +419,47 @@ impl Client {
     where
         B: Serialize + ?Sized,
     {
-        self.inner.limiter.acquire(key, scope).await;
+        let mut granted = self.inner.limiter.acquire(key, scope).await;
+        let result = self
+            .send_granted(
+                &mut granted,
+                key,
+                scope,
+                method,
+                path,
+                query,
+                body,
+                authenticated,
+            )
+            .await;
+        // A 401 is refused before the endpoint's handler runs, so the server
+        // charged nothing and neither should the local mirror. The grant
+        // handed back is this request's own (`granted` follows it through any
+        // 429 retry), not whichever happens to be newest.
+        if matches!(result, Err(ApiError::Unauthorized)) {
+            self.inner.limiter.refund_grant(key, scope, granted);
+        }
+        result
+    }
 
+    /// [`send_raw`](Self::send_raw) after the grant: bearer, send, 429
+    /// handling, response bytes. `granted` is updated when a retry draws a
+    /// grant of its own.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_granted<B>(
+        &self,
+        granted: &mut Instant,
+        key: EndpointKey,
+        scope: Option<&str>,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&B>,
+        authenticated: bool,
+    ) -> Result<Vec<u8>>
+    where
+        B: Serialize + ?Sized,
+    {
         let url = self.url(path)?;
         let id_token = if authenticated {
             let t = self.inner.tokens.read().await;
@@ -458,14 +503,22 @@ impl Client {
                 // § Terms forbids, so the answer has to come from a limit hit in
                 // ordinary use. Values only, no request body and no token.
                 log_rate_limit_headers(key, &resp);
-                let wait = parse_retry_after(&resp).unwrap_or_else(|| backoff_delay(attempt));
+                // No hint means no telling which window is full. Every limit
+                // the spec documents has at least a rolling minute, so a
+                // minute is the shortest wait that is certain to find room;
+                // anything shorter just earns the next 429.
+                let wait = parse_retry_after(&resp).unwrap_or(NO_HINT_429_WAIT);
                 self.inner.limiter.penalise(key, wait);
                 Some(wait)
             } else {
                 None
             };
 
-            if let Some(wait) = retry_after {
+            // Only a short wait is taken inline. Anything longer is surfaced
+            // at once with its hint, so the UI can say when to try again: a
+            // request that hangs silently for half a minute and then goes out
+            // is not one a person is driving (§ Terms).
+            if let Some(wait) = retry_after.filter(|w| *w <= MAX_INLINE_429_WAIT) {
                 if attempt < MAX_429_RETRIES {
                     tracing::warn!(
                         endpoint = ?key,
@@ -483,7 +536,8 @@ impl Client {
                     // until it does, which on a 1/hour endpoint (`UsersPoke`) is
                     // the best part of an hour spent hanging. Fall through
                     // instead and surface the 429 with the server's own hint.
-                    if self.inner.limiter.try_acquire(key, scope) {
+                    if let Some(at) = self.inner.limiter.try_acquire_at(key, scope) {
+                        *granted = at;
                         continue;
                     }
                 }
@@ -536,6 +590,31 @@ impl Client {
     }
 }
 
+/// One path segment, percent-encoded, for a value that came from data: a
+/// username, a slug, a topic, an id.
+///
+/// Every byte outside RFC 3986's unreserved set is encoded, so a topic such
+/// as `c#` or `a?b` stays one segment instead of cutting the path short or
+/// starting a query. Dot segments cannot be encoded away (a URL parser reads
+/// `%2e%2e` as `..` too), so an empty, `.` or `..` segment is refused: none
+/// names anything the API serves, and each would address a different route.
+pub(crate) fn seg(value: &str) -> Result<String> {
+    if matches!(value, "" | "." | "..") {
+        return Err(ApiError::Config(format!(
+            "{value:?} cannot be a path segment"
+        )));
+    }
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(out)
+}
+
 /// Recast a failure of the `/v1/auth/refresh` sub-request into one that cannot
 /// be mistaken for the caller's own request being rejected.
 ///
@@ -567,7 +646,7 @@ impl Client {
 /// session just as `Unauthorized` would, but it says why, and that is the only
 /// thing the user can act on. It is not an `Api` status either, so no caller
 /// can read it as its own request being rejected.
-fn refresh_failure(e: ApiError) -> ApiError {
+pub(crate) fn refresh_failure(e: ApiError) -> ApiError {
     match e {
         ApiError::Account { .. } => e,
         ApiError::Api { status, .. } if (400..500).contains(&status) => ApiError::Unauthorized,
@@ -627,12 +706,6 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
         .to_str()
         .ok()?;
     raw.parse::<u64>().ok().map(Duration::from_secs)
-}
-
-fn backoff_delay(attempt: u32) -> Duration {
-    // 1s, 2s, 4s — capped at 30s.
-    let secs = 1u64 << attempt.min(5);
-    Duration::from_secs(secs.min(30))
 }
 
 /// Decode a response body, logging the raw JSON on failure. Several response
@@ -730,6 +803,14 @@ mod tests {
         )
     }
 
+    fn throttled_without_hint() -> String {
+        response(
+            "429 Too Many Requests",
+            &[],
+            r#"{"error":{"code":"RATE_LIMITED","message":"slow down"}}"#,
+        )
+    }
+
     /// End of the request head, one past the blank line.
     fn header_end(buf: &[u8]) -> Option<usize> {
         buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
@@ -751,20 +832,126 @@ mod tests {
     /// Read one whole request, head and body. Draining the body matters: a
     /// socket closed with unread data in it is reset rather than shut down, and
     /// the reset can lose the response that was just written to it.
-    async fn read_request(sock: &mut TcpStream) {
+    async fn read_request(sock: &mut TcpStream) -> Vec<u8> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 1024];
         loop {
             if let Some(end) = header_end(&buf) {
                 if buf.len() >= end + content_length(&buf[..end]) {
-                    return;
+                    return buf;
                 }
             }
             match sock.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => return buf,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
             }
         }
+    }
+
+    /// One request as the server saw it.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        /// Path and query, exactly as sent.
+        target: String,
+        /// Header names lower-cased.
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl Seen {
+        fn parse(raw: &[u8]) -> Self {
+            let end = header_end(raw).unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..end]);
+            let mut lines = head.split("\r\n");
+            let mut start = lines.next().unwrap_or_default().split(' ');
+            let method = start.next().unwrap_or_default().to_string();
+            let target = start.next().unwrap_or_default().to_string();
+            let headers = lines
+                .filter_map(|l| l.split_once(':'))
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect();
+            let body = String::from_utf8_lossy(&raw[end.min(raw.len())..]).to_string();
+            Self {
+                method,
+                target,
+                headers,
+                body,
+            }
+        }
+
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+
+        fn json(&self) -> serde_json::Value {
+            serde_json::from_str(&self.body).unwrap_or(serde_json::Value::Null)
+        }
+
+        fn path(&self) -> &str {
+            self.target.split('?').next().unwrap_or_default()
+        }
+
+        fn query(&self) -> Vec<(String, String)> {
+            url::Url::parse(&format!("http://x{}", self.target))
+                .map(|u| u.query_pairs().into_owned().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    /// [`client_served_by`] that also keeps every request it answered.
+    async fn client_recording(
+        responses: Vec<String>,
+    ) -> (Client, std::sync::Arc<std::sync::Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            for body in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let raw = read_request(&mut sock).await;
+                log.lock().unwrap().push(Seen::parse(&raw));
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let c = Client::builder()
+            .base_url_str(&format!("http://{addr}"))
+            .unwrap()
+            .build()
+            .unwrap();
+        c.set_tokens(Tokens {
+            id_token: "id1".into(),
+            refresh_token: "r1".into(),
+            ..Tokens::default()
+        })
+        .await;
+        (c, seen)
+    }
+
+    fn ok(data: &str) -> String {
+        response("200 OK", &[], &format!(r#"{{"data":{data}}}"#))
+    }
+
+    fn page(data: &str, cursor: &str) -> String {
+        response(
+            "200 OK",
+            &[],
+            &format!(r#"{{"data":{data},"cursor":{cursor}}}"#),
+        )
+    }
+
+    fn refreshed(id_token: &str) -> String {
+        ok(&format!(
+            r#"{{"idToken":"{id_token}","rtdbToken":"rt2","rtdbUrl":"https://db.example"}}"#
+        ))
     }
 
     /// A `Client` pointed at a throwaway server that answers each request with
@@ -873,12 +1060,93 @@ mod tests {
         );
     }
 
-    #[test]
-    fn backoff_grows_exponentially_capped() {
-        assert_eq!(backoff_delay(0), Duration::from_secs(1));
-        assert_eq!(backoff_delay(1), Duration::from_secs(2));
-        assert_eq!(backoff_delay(2), Duration::from_secs(4));
-        assert_eq!(backoff_delay(10), Duration::from_secs(30));
+    #[tokio::test]
+    async fn a_429_with_no_hint_holds_the_endpoint_for_a_minute_and_is_not_retried() {
+        // § Rate Limits windows are rolling minutes (or longer). Retrying
+        // after a second or two, and then telling the reader "retry after 8s",
+        // only earned another 429; and the request must not hang either.
+        let c = client_served_by(vec![throttled_without_hint()]).await;
+        let err = c
+            .send_with_refresh::<()>(
+                EndpointKey::EntriesGet,
+                None,
+                Method::GET,
+                "/v1/posts/p1",
+                &[],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::RateLimited {
+                    retry_after_secs: 60
+                }
+            ),
+            "got {err:?}"
+        );
+        let wait = c.time_until_writable(EndpointKey::EntriesGet);
+        assert!(wait > Duration::from_secs(55), "{wait:?}");
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_is_surfaced_not_slept_on() {
+        // Only the served 429 is queued: if the client slept on it and retried,
+        // the retry would find no response and fail some other way.
+        let c = client_served_by(vec![throttled("30")]).await;
+        let started = std::time::Instant::now();
+        let err = c
+            .send_with_refresh::<()>(
+                EndpointKey::EntriesGet,
+                None,
+                Method::GET,
+                "/v1/posts/p1",
+                &[],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::RateLimited {
+                    retry_after_secs: 30
+                }
+            ),
+            "got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_hands_back_its_own_grant_not_the_newest() {
+        // Two posts on EntriesCreate (2/min): A is refused with a 401 after B
+        // has drawn its grant. Refunding the newest grant would drop B's and
+        // keep A's older one, which ages out first, so the client would think a
+        // slot frees up before the server's window (which holds B) does.
+        let c = client_served_by(vec![]).await;
+        let limiter = &c.inner.limiter;
+        let a = limiter.acquire(EndpointKey::EntriesCreate, None).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let b = limiter.acquire(EndpointKey::EntriesCreate, None).await;
+        limiter.refund_grant(EndpointKey::EntriesCreate, None, a);
+        assert_eq!(
+            limiter.live_minute_grants(EndpointKey::EntriesCreate, None),
+            Some(1)
+        );
+        // What is left is B's grant: refunding B now empties the window, and
+        // refunding A again does nothing.
+        limiter.refund_grant(EndpointKey::EntriesCreate, None, a);
+        assert_eq!(
+            limiter.live_minute_grants(EndpointKey::EntriesCreate, None),
+            Some(1)
+        );
+        limiter.refund_grant(EndpointKey::EntriesCreate, None, b);
+        assert_eq!(
+            limiter.live_minute_grants(EndpointKey::EntriesCreate, None),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1098,6 +1366,390 @@ mod tests {
         );
     }
 
+    // ---- requests as the spec documents them ---------------------------------
+
+    #[tokio::test]
+    async fn a_reset_forgets_spent_budgets() {
+        let c = client_served_by(vec![]).await;
+        let _ = c
+            .inner
+            .limiter
+            .acquire(EndpointKey::EntriesCreate, None)
+            .await;
+        let _ = c
+            .inner
+            .limiter
+            .acquire(EndpointKey::EntriesCreate, None)
+            .await;
+        assert!(!c.time_until_writable(EndpointKey::EntriesCreate).is_zero());
+        c.reset_rate_limits();
+        assert_eq!(
+            c.time_until_writable(EndpointKey::EntriesCreate),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn the_auth_routes_carry_no_bearer_and_the_documented_bodies() {
+        let (c, seen) = client_recording(vec![
+            ok(r#"{"idToken":"id9","refreshToken":"r9","rtdbUrl":"https://db.example"}"#),
+            refreshed("id10"),
+            ok(r#"{"sent":true}"#),
+            ok(r#"{"available":true,"username":"neo"}"#),
+        ])
+        .await;
+        c.login("me@example.com", "pw").await.unwrap();
+        c.refresh().await.unwrap();
+        assert!(c.resend_verification().await.unwrap());
+        c.check_username("neo").await.unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        let routes: Vec<_> = seen.iter().map(|s| (s.method.as_str(), s.path())).collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("POST", "/v1/auth/login"),
+                ("POST", "/v1/auth/refresh"),
+                ("POST", "/v1/auth/resend-verification"),
+                ("POST", "/v1/auth/check-username"),
+            ]
+        );
+        for s in &seen {
+            assert_eq!(
+                s.header("authorization"),
+                None,
+                "{} sends no bearer",
+                s.path()
+            );
+        }
+        assert_eq!(
+            seen[0].json(),
+            serde_json::json!({"email":"me@example.com","password":"pw"})
+        );
+        assert_eq!(seen[1].json(), serde_json::json!({"refreshToken":"r9"}));
+        // § Resend Verification Email: the idToken goes in the body.
+        assert_eq!(seen[2].json(), serde_json::json!({"idToken":"id10"}));
+        assert_eq!(seen[3].json()["username"], "neo");
+        // § Refresh Token keeps the refreshToken and replaces the rest.
+        let t = c.tokens().await;
+        assert_eq!(t.refresh_token, "r9");
+        assert_eq!(t.id_token, "id10");
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_refreshed_and_the_retry_carries_the_new_one() {
+        let (c, seen) = client_recording(vec![
+            unauthorized(),
+            refreshed("id2"),
+            ok(r#"{"postId":"p1","authorId":"u","authorUsername":"a","content":"c"}"#),
+        ])
+        .await;
+        c.get_entry("p1").await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].header("authorization"), Some("Bearer id1"));
+        assert_eq!(seen[1].path(), "/v1/auth/refresh");
+        assert_eq!(seen[2].header("authorization"), Some("Bearer id2"));
+    }
+
+    #[tokio::test]
+    async fn a_resend_with_an_expired_token_refreshes_instead_of_signing_out() {
+        let (c, seen) = client_recording(vec![
+            unauthorized(),
+            refreshed("id2"),
+            ok(r#"{"sent":true}"#),
+        ])
+        .await;
+        assert!(c.resend_verification().await.unwrap());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].json()["idToken"], "id1");
+        assert_eq!(
+            seen[2].json()["idToken"],
+            "id2",
+            "the retry sends the fresh token"
+        );
+        // 1/min: had the refused attempt kept its grant, the retry would have
+        // waited a minute for its own. One grant is left: the one that went
+        // through.
+        assert_eq!(
+            c.inner
+                .limiter
+                .live_minute_grants(EndpointKey::AuthResendVerification, None),
+            Some(1)
+        );
+    }
+
+    fn entry_json(id: &str) -> String {
+        format!(r#"{{"postId":"{id}","authorId":"u","authorUsername":"a","content":"c"}}"#)
+    }
+
+    #[tokio::test]
+    async fn entry_and_event_requests_match_the_spec() {
+        let attendance = r#"{"postId":"p1","attending":true,"attendeesCount":1,"open":true}"#;
+        let (c, seen) = client_recording(vec![
+            ok(r#"{"postId":"p1","slug":"s"}"#),
+            ok(r#"{"postId":"p1"}"#),
+            ok(r#"{"flagged":true,"flagId":"f1","postId":"p1"}"#),
+            page(&format!("[{}]", entry_json("p2")), "null"),
+            ok(&entry_json("p3")),
+            ok(attendance),
+            ok(attendance),
+            ok(attendance),
+            page(r#"[{"userId":"u1","username":"neo"}]"#, r#""u1""#),
+            ok(r#"{"replyId":"r1"}"#),
+            ok(r#"{"watching":true}"#),
+            ok(r#"{"watching":true}"#),
+            ok(r#"{"watching":false}"#),
+            page("[]", "null"),
+            page("[]", "null"),
+        ])
+        .await;
+        let event = crate::Event {
+            title: " Party ".into(),
+            location: None,
+            link: None,
+            start_at: time::OffsetDateTime::now_utc() + Duration::from_secs(86_400),
+            end_at: None,
+            utc_offset_minutes: 60,
+        };
+        c.create_entry(&crate::NewEntry {
+            content: "hi".into(),
+            topics: vec!["music".into(), "events".into()],
+            replies_disabled: true,
+            event: Some(event.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        c.edit_entry(
+            "p1",
+            &crate::EntryEdit {
+                event: crate::Patch::Clear,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        c.flag_entry("p1", Some("spam")).await.unwrap();
+        c.list_jukebox(Some("p0"), Some(50), Some("Hip Hop"))
+            .await
+            .unwrap();
+        c.get_entry_by_slug("someone", "my-post").await.unwrap();
+        c.attendance("p1").await.unwrap();
+        c.attend("p1").await.unwrap();
+        c.unattend("p1").await.unwrap();
+        c.list_attendees("p1", Some("u0"), None).await.unwrap();
+        c.create_reply("p1", "hello", Some("r0"), &[])
+            .await
+            .unwrap();
+        c.watch_status("p1").await.unwrap();
+        c.watch_thread("p1").await.unwrap();
+        c.unwatch_thread("p1").await.unwrap();
+        c.list_watches(None, None).await.unwrap();
+        c.list_topic_posts("c#", None, None).await.unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        let routes: Vec<_> = seen.iter().map(|s| (s.method.as_str(), s.path())).collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("POST", "/v1/posts"),
+                ("PATCH", "/v1/posts/p1"),
+                ("POST", "/v1/posts/p1/flag"),
+                ("GET", "/v1/posts"),
+                ("GET", "/v1/users/someone/posts/my-post"),
+                ("GET", "/v1/posts/p1/attend"),
+                ("POST", "/v1/posts/p1/attend"),
+                ("DELETE", "/v1/posts/p1/attend"),
+                ("GET", "/v1/posts/p1/attendees"),
+                ("POST", "/v1/replies"),
+                ("GET", "/v1/posts/p1/watch"),
+                ("POST", "/v1/posts/p1/watch"),
+                ("DELETE", "/v1/posts/p1/watch"),
+                ("GET", "/v1/watches"),
+                ("GET", "/v1/topics/c%23/posts"),
+            ]
+        );
+        let create = seen[0].json();
+        assert_eq!(create["repliesDisabled"], true);
+        assert_eq!(
+            create["topics"],
+            serde_json::json!(["music"]),
+            "events is the server's"
+        );
+        assert_eq!(create["event"]["title"], "Party", "trimmed");
+        assert_eq!(seen[1].json(), serde_json::json!({"event": null}));
+        assert_eq!(seen[2].json(), serde_json::json!({"reason": "spam"}));
+        let feed = seen[3].query();
+        for pair in [
+            ("audio", "1"),
+            ("genre", "hip-hop"),
+            ("cursor", "p0"),
+            ("limit", "50"),
+        ] {
+            assert!(
+                feed.contains(&(pair.0.to_string(), pair.1.to_string())),
+                "{pair:?} in {feed:?}"
+            );
+        }
+        assert!(
+            seen[6].body.is_empty() || seen[6].json().is_null(),
+            "attend has no body"
+        );
+        let attendees = seen[8].query();
+        assert!(
+            attendees.contains(&("cursor".into(), "u0".into())),
+            "{attendees:?}"
+        );
+        assert_eq!(
+            seen[9].json(),
+            serde_json::json!({"postId":"p1","content":"hello","parentReplyId":"r0"})
+        );
+    }
+
+    #[tokio::test]
+    async fn search_requests_match_the_spec() {
+        let (c, seen) = client_recording(vec![
+            ok(r#"{"users":[],"posts":[],"replies":[]}"#),
+            page(r#"[{"type":"post","postId":"p1"}]"#, r#""1""#),
+        ])
+        .await;
+        c.search_all("neon").await.unwrap();
+        let (_, next) = c
+            .search_typed("neon", crate::SearchType::Posts, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            next.as_deref(),
+            Some("1"),
+            "§ Search: cursor is the next page"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].path(), "/v1/search");
+        let all = seen[0].query();
+        assert!(all.contains(&("q".into(), "neon".into())));
+        assert!(all.contains(&("type".into(), "all".into())));
+        let typed = seen[1].query();
+        assert!(typed.contains(&("type".into(), "posts".into())));
+        assert!(typed.contains(&("page".into(), "0".into())));
+    }
+
+    #[tokio::test]
+    async fn the_cmail_delete_request_matches_the_spec() {
+        let (c, seen) = client_recording(vec![ok(
+            r#"{"conversationId":"c1","messageId":"m1","deleted":true}"#,
+        )])
+        .await;
+        assert!(c.delete_cmail_message("c1", "m1").await.unwrap().deleted);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            (seen[0].method.as_str(), seen[0].path()),
+            ("DELETE", "/v1/cmail/c1/messages/m1")
+        );
+    }
+
+    // ---- error codes ---------------------------------------------------------
+
+    #[test]
+    fn every_documented_error_code_has_its_documented_status() {
+        // § Error Codes, row by row.
+        for (code, status) in [
+            ("UNAUTHORIZED", 401),
+            ("FORBIDDEN", 403),
+            ("BANNED", 403),
+            ("EMAIL_NOT_VERIFIED", 403),
+            ("NOT_FOUND", 404),
+            ("VALIDATION_ERROR", 400),
+            ("CONFLICT", 409),
+            ("RATE_LIMITED", 429),
+            ("INTERNAL_ERROR", 500),
+            ("BAD_GATEWAY", 502),
+        ] {
+            let parsed: ErrorCode = serde_json::from_str(&format!("\"{code}\"")).unwrap();
+            assert_eq!(parsed.http_status(), status, "{code}");
+        }
+    }
+
+    #[test]
+    fn an_unverified_email_is_not_an_account_refusal() {
+        // Also a 403 any call can answer with, but the session is fine
+        // (§ Access): it must stay a plain error, never end the session.
+        let err = parse_error_body(
+            StatusCode::FORBIDDEN,
+            br#"{"error":{"code":"EMAIL_NOT_VERIFIED","message":"Email not verified"}}"#,
+        );
+        assert!(
+            matches!(
+                err,
+                ApiError::Api {
+                    code: ErrorCode::EmailNotVerified,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    // ---- § Poke a User: a rejected poke is not charged -----------------------
+
+    #[tokio::test]
+    async fn a_rejected_poke_is_refunded_and_a_delivered_one_is_not() {
+        for status in ["400 Bad Request", "403 Forbidden", "404 Not Found"] {
+            let code = match status {
+                "400 Bad Request" => "VALIDATION_ERROR",
+                "403 Forbidden" => "FORBIDDEN",
+                _ => "NOT_FOUND",
+            };
+            let c = client_served_by(vec![response(
+                status,
+                &[],
+                &format!(r#"{{"error":{{"code":"{code}","message":"no"}}}}"#),
+            )])
+            .await;
+            assert!(c.poke_user("bob").await.is_err());
+            assert_eq!(
+                c.time_until_writable(EndpointKey::UsersPoke),
+                Duration::ZERO,
+                "{status} is not charged"
+            );
+        }
+        let c = client_served_by(vec![response(
+            "201 Created",
+            &[],
+            r#"{"data":{"poked":true,"username":"bob"}}"#,
+        )])
+        .await;
+        c.poke_user("bob").await.unwrap();
+        assert!(
+            !c.time_until_writable(EndpointKey::UsersPoke).is_zero(),
+            "a delivered poke spends the hour"
+        );
+        let c = client_served_by(vec![throttled("30")]).await;
+        assert!(c.poke_user("bob").await.is_err());
+        assert!(
+            !c.time_until_writable(EndpointKey::UsersPoke).is_zero(),
+            "a 429 is not refunded"
+        );
+    }
+
+    #[test]
+    fn a_path_segment_from_data_stays_one_segment() {
+        assert_eq!(seg("music").unwrap(), "music");
+        assert_eq!(seg("hip-hop_2.0~").unwrap(), "hip-hop_2.0~");
+        assert_eq!(seg("c#").unwrap(), "c%23");
+        assert_eq!(seg("a?b/c").unwrap(), "a%3Fb%2Fc");
+        assert_eq!(seg("café").unwrap(), "caf%C3%A9");
+        for dots in ["", ".", ".."] {
+            assert!(seg(dots).is_err(), "{dots:?}");
+        }
+        // And through the URL join the client uses, it is still one segment.
+        let base = Url::parse("https://api.example/").unwrap();
+        let url = base
+            .join(&format!("/v1/topics/{}/posts", seg("a?b").unwrap()))
+            .unwrap();
+        assert_eq!(url.path(), "/v1/topics/a%3Fb/posts");
+        assert_eq!(url.query(), None);
+    }
+
     #[test]
     fn an_account_403_leaves_the_per_action_error_type() {
         let err = parse_error_body(
@@ -1294,7 +1946,12 @@ mod tests {
         // prove they draw on one budget rather than one each. Split into a key
         // per endpoint, the client would spend a multiple of what the server
         // allows and sail past its own limiter into a 429.
-        let flagged = response("200 OK", &[], r#"{"data":{"flagged":true,"flagId":"f1"}}"#);
+        // § Flag an Entry: a new report is a 201 naming what was reported.
+        let flagged = response(
+            "201 Created",
+            &[],
+            r#"{"data":{"postId":"p1","flagged":true,"flagId":"f1"}}"#,
+        );
         let c = client_served_by(vec![flagged; 5]).await;
 
         c.flag_entry("p1", None).await.unwrap();

@@ -149,7 +149,7 @@ impl Clock {
 /// Per § Rate Limits the server counts requests over a trailing span rather than
 /// refilling an allowance gradually, so this records grant times and admits a
 /// request only while fewer than `capacity` of them lie inside the span ending
-/// now. `capacity` is at most 300 (the cIRC and C-Mail daily caps), so the
+/// now. `capacity` is at most 1,000 (the cIRC and C-Mail daily caps), so the
 /// record is a few kilobytes at worst.
 #[derive(Debug)]
 struct Window {
@@ -210,6 +210,17 @@ impl Window {
     /// A no-op on an empty record: a refund can never invent a grant.
     fn undo_last(&mut self) {
         self.grants.pop_back();
+    }
+
+    /// Remove the grant recorded at `at`, the one a refunded request drew.
+    /// The newest grant may belong to a later request still in flight, and
+    /// dropping that one instead would leave the refunded request's grant in
+    /// the window and free a slot the server has in fact used. A no-op when no
+    /// grant was recorded at `at` (it has aged out, or never was).
+    fn undo_at(&mut self, at: Instant) {
+        if let Some(i) = self.grants.iter().rposition(|g| *g == at) {
+            self.grants.remove(i);
+        }
     }
 }
 
@@ -295,6 +306,13 @@ impl Budget {
         }
     }
 
+    /// Take back the grant recorded at `at` in every window.
+    fn undo_at(&mut self, at: Instant) {
+        for window in self.windows_mut() {
+            window.undo_at(at);
+        }
+    }
+
     /// Whether this budget now holds nothing an observer could distinguish from
     /// one that has never been used: no live grants and no live penalty.
     fn is_idle(&self, now: Instant) -> bool {
@@ -356,6 +374,16 @@ impl EndpointLimiter {
         }
     }
 
+    /// Forget every grant and penalty. For a different account signing in:
+    /// the documented limits are per account (only check-username is counted
+    /// per IP), so one account's spent budgets are nothing to the next.
+    pub fn reset(&self) {
+        self.budgets
+            .lock()
+            .expect("rate-limit mutex poisoned")
+            .clear();
+    }
+
     /// A limiter whose clock only moves when [`EndpointLimiter::advance`] is
     /// called. Test-only: it makes the rolling windows testable without
     /// sleeping. Do not `acquire` a drained budget on one, that would spin.
@@ -406,13 +434,16 @@ impl EndpointLimiter {
     /// `None` for the endpoints with no second dimension, which is most of
     /// them. When both budgets apply, both must admit the call and the grant is
     /// all-or-nothing.
-    pub async fn acquire(&self, key: EndpointKey, scope: Option<&str>) {
+    ///
+    /// Returns when the grant was recorded, which is what
+    /// [`refund_grant`](Self::refund_grant) needs to take back this request's
+    /// grant and no other.
+    pub async fn acquire(&self, key: EndpointKey, scope: Option<&str>) -> Instant {
         loop {
-            let wait = self.try_take_or_wait(key, scope);
-            if wait.is_zero() {
-                return;
+            match self.try_take(key, scope) {
+                Ok(at) => return at,
+                Err(wait) => tokio::time::sleep(wait).await,
             }
-            tokio::time::sleep(wait).await;
         }
     }
 
@@ -423,8 +454,15 @@ impl EndpointLimiter {
     /// retry in the request layer uses it so a retry cannot go out on a budget
     /// that has nothing left, and cannot block the request for the hour it
     /// would take `acquire` to find a grant on a 1/hour endpoint either.
+    #[cfg(test)]
     pub fn try_acquire(&self, key: EndpointKey, scope: Option<&str>) -> bool {
-        self.try_take_or_wait(key, scope).is_zero()
+        self.try_take(key, scope).is_ok()
+    }
+
+    /// [`try_acquire`](Self::try_acquire), reporting when the grant was
+    /// recorded so it can be refunded exactly.
+    pub fn try_acquire_at(&self, key: EndpointKey, scope: Option<&str>) -> Option<Instant> {
+        self.try_take(key, scope).ok()
     }
 
     /// Non-mutating estimate of the wait until `key` in `scope` could send
@@ -453,13 +491,30 @@ impl EndpointLimiter {
     /// budget holding no grants does nothing, so a stray refund can never mint
     /// an allowance the server did not give.
     pub fn refund(&self, key: EndpointKey, scope: Option<&str>) {
+        self.refund_with(key, scope, Budget::undo_last);
+    }
+
+    /// Take back the grant a request drew at `at` (from
+    /// [`acquire`](Self::acquire)) in both budgets for `key`.
+    ///
+    /// Prefer this over [`refund`](Self::refund) wherever the grant time is
+    /// known. By the time a refused request is refunded, a later one may have
+    /// drawn the newest grant; refunding that leaves the refused request's
+    /// older grant in the window, where it ages out sooner than the one the
+    /// server is actually counting, and the client then sends one request too
+    /// many into the server's window.
+    pub fn refund_grant(&self, key: EndpointKey, scope: Option<&str>, at: Instant) {
+        self.refund_with(key, scope, |budget| budget.undo_at(at));
+    }
+
+    fn refund_with(&self, key: EndpointKey, scope: Option<&str>, undo: impl Fn(&mut Budget)) {
         let mut budgets = self.budgets.lock().expect("rate-limit mutex poisoned");
         if let Some(budget) = budgets.get_mut(&BudgetKey::overall(key)) {
-            budget.undo_last();
+            undo(budget);
         }
         if let Some(sk) = scoped_key(key, scope) {
             if let Some(budget) = budgets.get_mut(&sk) {
-                budget.undo_last();
+                undo(budget);
             }
         }
     }
@@ -506,7 +561,20 @@ impl EndpointLimiter {
     /// never got to use. Both budgets are therefore inspected and charged
     /// inside a single lock acquisition, and nothing is charged unless both can
     /// pay.
+    /// The wait-or-grant shape the tests were written against: zero when a
+    /// grant was recorded, otherwise the wait.
+    #[cfg(test)]
     fn try_take_or_wait(&self, key: EndpointKey, scope: Option<&str>) -> Duration {
+        self.try_take(key, scope).err().unwrap_or(Duration::ZERO)
+    }
+
+    /// Record a grant now and report when, or report how long until one is
+    /// possible.
+    fn try_take(
+        &self,
+        key: EndpointKey,
+        scope: Option<&str>,
+    ) -> std::result::Result<Instant, Duration> {
         let mut budgets = self.budgets.lock().expect("rate-limit mutex poisoned");
         let now = self.clock.now();
         let overall_key = BudgetKey::overall(key);
@@ -545,7 +613,7 @@ impl EndpointLimiter {
 
         let wait = overall_wait.max(scoped_wait);
         if !wait.is_zero() {
-            return wait;
+            return Err(wait);
         }
 
         budgets
@@ -558,7 +626,7 @@ impl EndpointLimiter {
                 .expect("scoped budget just inserted")
                 .record(now);
         }
-        Duration::ZERO
+        Ok(now)
     }
 }
 
@@ -669,7 +737,7 @@ mod tests {
 
     #[tokio::test]
     async fn hourly_cap_gates_even_when_the_minute_window_is_clear() {
-        // CmailSend declares 15/min, 150/hour, 300/day. Modelling the hourly
+        // CmailSend declares 15/min, 150/hour, 1000/day. Modelling the hourly
         // window matters because 15/min * 60 = 900 would let the client blow
         // past the 150/hour server cap. Spend the hour's allowance 15 at a
         // time, a minute apart, so the minute window is empty at the end and
@@ -772,6 +840,44 @@ mod tests {
             0,
             "the room's own budget must be untouched"
         );
+    }
+
+    #[test]
+    fn an_hourly_cap_holds_until_its_hour_rolls() {
+        // § Resend Verification Email: 1/min, 5/hour. Five sends a minute
+        // apart fill the hour; the sixth waits for the first to age out.
+        let limiter = EndpointLimiter::manual();
+        let key = EndpointKey::AuthResendVerification;
+        for _ in 0..5 {
+            assert!(limiter.try_acquire(key, None));
+            limiter.advance(Duration::from_secs(61));
+        }
+        let wait = limiter.peek_wait(key, None);
+        assert!(
+            wait > Duration::from_secs(3_000) && wait <= Duration::from_secs(3_600),
+            "{wait:?}"
+        );
+        limiter.advance(wait);
+        assert!(limiter.try_acquire(key, None));
+    }
+
+    #[test]
+    fn a_daily_cap_holds_until_its_day_rolls() {
+        // § Rate Limits: "24 hours for daily". Entries are 2/min, 24/day.
+        let limiter = EndpointLimiter::manual();
+        let key = EndpointKey::EntriesCreate;
+        for _ in 0..24 {
+            assert!(limiter.try_acquire(key, None));
+            limiter.advance(Duration::from_secs(31));
+        }
+        let wait = limiter.peek_wait(key, None);
+        assert!(
+            wait > Duration::from_secs(85_000) && wait <= Duration::from_secs(86_400),
+            "{wait:?}"
+        );
+        assert!(!limiter.try_acquire(key, None));
+        limiter.advance(wait);
+        assert!(limiter.try_acquire(key, None));
     }
 
     #[tokio::test]

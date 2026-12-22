@@ -1,4 +1,4 @@
-//! Notification types and endpoints (`/v1/notifications/*`, API v0.8.10
+//! Notification types and endpoints (`/v1/notifications/*`, API v0.9.8
 //! § Notifications).
 use reqwest::Method;
 use serde::{Deserialize, Deserializer};
@@ -218,13 +218,11 @@ pub struct NotificationMetadata {
     #[serde(default)]
     pub is_guild_thread: Option<bool>,
 
-    /// cIRC room slug, on a `chat_mention`, for jumping to the room.
-    ///
-    /// Undocumented: § Notification object lists `targetType` as only `post` or
-    /// `reply` and describes `metadata` as open-ended, so a chat mention carries
-    /// no documented deep-link target. This key is what the server actually
-    /// sends, so it is read optionally and everything degrades to the old
-    /// behaviour when it is absent.
+    /// cIRC room slug, on a `chat_mention`, for jumping to the room. One of
+    /// the chat keys § Notification object lists (`roomSlug`, `roomName`,
+    /// `messageContent`); `targetType` has no value for a room, so this is the
+    /// only deep-link target a chat mention has. Optional like every
+    /// `metadata` key.
     #[serde(default)]
     pub room_slug: Option<String>,
 
@@ -237,6 +235,15 @@ pub struct NotificationMetadata {
     /// preview next to the summary.
     #[serde(default)]
     pub message_content: Option<String>,
+
+    /// The entry text a `post_mention` came from (§ Notification object:
+    /// "`postContent` / `replyContent` (the mention source text)").
+    #[serde(default)]
+    pub post_content: Option<String>,
+
+    /// The reply text a `reply_mention` came from.
+    #[serde(default)]
+    pub reply_content: Option<String>,
 
     /// The event's title, on the `event_*` types (v0.9.8 § Event
     /// notifications).
@@ -292,7 +299,9 @@ where
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notification {
-    #[serde(alias = "id")]
+    /// The spec field is `id` (§ Notification object); `notificationId` is
+    /// read too.
+    #[serde(rename = "id", alias = "notificationId")]
     pub notification_id: String,
 
     #[serde(rename = "type")]
@@ -454,6 +463,25 @@ impl Notification {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// The text a mention came from (§ Notification object:
+    /// "`postContent` / `replyContent` (the mention source text)"): the reply's
+    /// for a `reply_mention`, the entry's for a `post_mention`, and whichever
+    /// is present for anything else. Trimmed; `None` when empty or absent.
+    #[must_use]
+    pub fn mention_preview(&self) -> Option<&str> {
+        let m = &self.metadata;
+        let ordered = if self.kind == NotificationType::ReplyMention {
+            [m.reply_content.as_deref(), m.post_content.as_deref()]
+        } else {
+            [m.post_content.as_deref(), m.reply_content.as_deref()]
+        };
+        ordered
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
     }
 
     /// Guild display name, for `guild_new_thread` summaries.
@@ -639,7 +667,7 @@ impl Client {
 
     /// `PATCH /v1/notifications/:id` — mark a single notification as read.
     pub async fn mark_notification_read(&self, notification_id: &str) -> Result<()> {
-        let path = format!("/v1/notifications/{notification_id}");
+        let path = format!("/v1/notifications/{}", crate::client::seg(notification_id)?);
         self.request_unit(
             EndpointKey::NotificationsMarkRead,
             Method::PATCH,
@@ -711,10 +739,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_mention_carries_the_text_it_came_from() {
+        let n: Notification = serde_json::from_str(
+            r#"{"id":"n1","type":"reply_mention","actorUsername":"trinity",
+                "metadata":{"postContent":"the entry","replyContent":"  hey @neo  "}}"#,
+        )
+        .unwrap();
+        assert_eq!(n.mention_preview(), Some("hey @neo"));
+        let n: Notification = serde_json::from_str(
+            r#"{"id":"n2","type":"post_mention","metadata":{"postContent":"look @neo"}}"#,
+        )
+        .unwrap();
+        assert_eq!(n.mention_preview(), Some("look @neo"));
+        let n: Notification =
+            serde_json::from_str(r#"{"id":"n3","type":"post_mention","metadata":null}"#).unwrap();
+        assert_eq!(n.mention_preview(), None);
+    }
+
+    #[test]
     fn a_chat_mention_carries_its_room_in_metadata() {
-        // Undocumented but real: the spec lists targetType as only post/reply,
-        // so a chat mention has no documented deep-link target and this key is
-        // the only way to know which room it means.
+        // § Notification object lists the chat keys; targetType has no value
+        // for a room, so this key is the only way to know which room it means.
         let n: Notification = serde_json::from_str(
             r#"{"id":"n1","type":"chat_mention","actorUsername":"trinity",
                 "metadata":{"roomSlug":"general","roomName":"General"}}"#,
@@ -1014,7 +1059,7 @@ mod tests {
     #[test]
     fn notification_decodes_minimal_shape() {
         let raw = r#"{
-            "notificationId": "n1",
+            "id": "n1",
             "type": "reply",
             "read": false,
             "createdAt": "2026-03-27T10:12:01Z",
@@ -1098,7 +1143,7 @@ mod tests {
 
     #[test]
     fn notification_tolerates_missing_fields() {
-        let raw = r#"{"notificationId":"n1","type":"poke"}"#;
+        let raw = r#"{"id":"n1","type":"poke"}"#;
         let n: Notification = serde_json::from_str(raw).unwrap();
         assert!(!n.read);
         assert!(n.created_at.is_none());

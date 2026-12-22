@@ -30,6 +30,12 @@ pub enum JournalIntent {
     ShowRevisions {
         note_id: String,
     },
+    /// Load the next page of the open note's revisions (§ List Revisions
+    /// takes `limit`/`cursor`); the first page is only the newest.
+    MoreRevisions {
+        note_id: String,
+        cursor: String,
+    },
     /// Switch back from revisions view to current content view.
     HideRevisions,
     Quit,
@@ -57,6 +63,8 @@ pub struct JournalScreen {
     pub revisions_for: Option<String>,
     pub revision_selected: usize,
     pub loading_revisions: bool,
+    /// Where the next page of revisions starts; `None` once all are loaded.
+    pub revisions_cursor: Option<String>,
     pub confirming_delete: bool,
 }
 
@@ -73,6 +81,7 @@ impl JournalScreen {
             revisions_for: None,
             revision_selected: 0,
             loading_revisions: false,
+            revisions_cursor: None,
             confirming_delete: false,
         }
     }
@@ -157,6 +166,19 @@ impl JournalScreen {
     }
 
     fn handle_key_revisions(&mut self, key: KeyEvent) -> JournalIntent {
+        let at_last = self.revision_selected + 1 >= self.revisions.len();
+        if matches!(key.code, KeyCode::Char('j') | KeyCode::Down)
+            && at_last
+            && !self.loading_revisions
+        {
+            // Past the last loaded revision, the older ones are a page away.
+            if let (Some(note_id), Some(cursor)) =
+                (self.revisions_for.clone(), self.revisions_cursor.clone())
+            {
+                self.loading_revisions = true;
+                return JournalIntent::MoreRevisions { note_id, cursor };
+            }
+        }
         match key.code {
             KeyCode::Char('j') | KeyCode::Down
                 if !self.revisions.is_empty()
@@ -200,14 +222,29 @@ impl JournalScreen {
         }
     }
 
-    pub fn apply_revisions(&mut self, note_id: String, result: Result<Vec<NoteRevision>, String>) {
+    /// Fold in a page of revisions: the first (`more == false`) replaces the
+    /// list and opens the revisions view, a later one extends it.
+    pub fn apply_revisions(
+        &mut self,
+        note_id: String,
+        result: Result<(Vec<NoteRevision>, Option<String>), String>,
+        more: bool,
+    ) {
         self.loading_revisions = false;
         match result {
-            Ok(revs) => {
-                self.revisions = revs;
-                self.revisions_for = Some(note_id);
-                self.revision_selected = 0;
-                self.mode = DetailMode::Revisions;
+            Ok((revs, cursor)) => {
+                if more {
+                    if self.revisions_for.as_deref() != Some(note_id.as_str()) {
+                        return;
+                    }
+                    self.revisions.extend(revs);
+                } else {
+                    self.revisions = revs;
+                    self.revisions_for = Some(note_id);
+                    self.revision_selected = 0;
+                    self.mode = DetailMode::Revisions;
+                }
+                self.revisions_cursor = cursor;
             }
             Err(msg) => self.error = Some(msg),
         }
@@ -286,8 +323,13 @@ impl JournalScreen {
             "really delete this note? y=yes, any other key=cancel".to_string()
         } else if self.mode == DetailMode::Revisions {
             format!(
-                "viewing revisions ({}) · v or backspace to return",
-                self.revisions.len()
+                "viewing revisions ({}{}) · v or backspace to return",
+                self.revisions.len(),
+                if self.revisions_cursor.is_some() {
+                    ", more below"
+                } else {
+                    ""
+                }
             )
         } else if self.next_cursor.is_some() {
             format!(
@@ -598,21 +640,62 @@ mod tests {
         s.apply_initial(Ok((vec![note("n1", "x")], None)));
         s.apply_revisions(
             "n1".into(),
-            Ok(vec![NoteRevision {
-                revision_number: 1,
-                content: "x".into(),
-                topics: vec![],
-                created_at: None,
-            }]),
+            Ok((
+                vec![NoteRevision {
+                    revision_number: 1,
+                    content: "x".into(),
+                    topics: vec![],
+                    created_at: None,
+                }],
+                None,
+            )),
+            false,
         );
         assert_eq!(s.mode, DetailMode::Revisions);
+    }
+
+    fn rev(n: u32) -> NoteRevision {
+        NoteRevision {
+            revision_number: n,
+            content: format!("v{n}"),
+            topics: vec![],
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn revisions_page_past_the_first_twenty() {
+        let mut s = JournalScreen::new();
+        s.apply_initial(Ok((vec![note("n1", "x")], None)));
+        s.apply_revisions(
+            "n1".into(),
+            Ok((vec![rev(3), rev(2)], Some("2".into()))),
+            false,
+        );
+        s.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('j'))),
+            JournalIntent::MoreRevisions {
+                note_id: "n1".into(),
+                cursor: "2".into()
+            }
+        );
+        s.apply_revisions("n1".into(), Ok((vec![rev(1)], None)), true);
+        assert_eq!(s.revisions.len(), 3);
+        s.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(s.revision_selected, 2);
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('j'))),
+            JournalIntent::None,
+            "the end"
+        );
     }
 
     #[test]
     fn v_in_revisions_mode_returns_to_current() {
         let mut s = JournalScreen::new();
         s.apply_initial(Ok((vec![note("n1", "x")], None)));
-        s.apply_revisions("n1".into(), Ok(vec![]));
+        s.apply_revisions("n1".into(), Ok((vec![], None)), false);
         let intent = s.handle_key(key(KeyCode::Char('v')));
         assert_eq!(intent, JournalIntent::HideRevisions);
     }

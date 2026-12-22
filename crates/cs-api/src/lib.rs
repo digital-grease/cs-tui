@@ -49,8 +49,8 @@ pub use cmail::{
 };
 pub use endpoint::EndpointKey;
 pub use entries::{
-    normalize_genre, validate_content_warning, CreatedEntry, EntryEdit, NewEntry, TitleEdit,
-    MAX_CONTENT_WARNING_LEN,
+    normalize_genre, validate_content_warning, validate_topics, CreatedEntry, EntryEdit, NewEntry,
+    TitleEdit, MAX_CONTENT_WARNING_LEN,
 };
 pub use error::{AccountStatus, ApiError, ErrorCode, Result};
 pub use events::{
@@ -80,9 +80,9 @@ pub use settings::{nickname_hue, NotificationPrefs, Settings, SettingsUpdate, IM
 pub use tokens::Tokens;
 pub use topics::Topic;
 pub use types::{
-    validate_write_attachments, Attachment, Entry, FlagResponse, Reply, AUDIO_ORIGIN_LATEX,
-    AUDIO_ORIGIN_YOUTUBE, MAX_ATTACHMENTS, MAX_AUDIO_ARTIST_LEN, MAX_AUDIO_GENRE_LEN,
-    MAX_AUDIO_TITLE_LEN,
+    text_len, validate_write_attachments, Attachment, Entry, FlagResponse, Reply,
+    AUDIO_ORIGIN_LATEX, AUDIO_ORIGIN_YOUTUBE, MAX_ATTACHMENTS, MAX_AUDIO_ARTIST_LEN,
+    MAX_AUDIO_GENRE_LEN, MAX_AUDIO_TITLE_LEN,
 };
 pub use users::{PokeResponse, User, UserGuild};
 pub use watch::Watch;

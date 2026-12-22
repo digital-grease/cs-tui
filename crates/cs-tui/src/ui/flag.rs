@@ -68,10 +68,12 @@ impl<T> FlagPrompt<T> {
         }
     }
 
-    /// Characters typed so far (the cap is on characters, not bytes).
+    /// How much of the cap the reason uses, measured as cs-api measures the
+    /// limit it enforces (UTF-16 units, see [`cs_api::text_len`]), so the
+    /// counter and the request agree: an emoji counts two.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.reason.chars().count()
+        cs_api::text_len(&self.reason)
     }
 
     /// Whether nothing has been typed yet. Submitting in this state is valid.
@@ -134,7 +136,7 @@ impl<T> FlagPrompt<T> {
     /// Insert one character at the caret, silently ignored once the reason is
     /// at [`MAX_FLAG_REASON`].
     fn insert(&mut self, c: char) {
-        if self.len() >= MAX_FLAG_REASON {
+        if self.len() + c.len_utf16() > MAX_FLAG_REASON {
             return;
         }
         let at = super::input::byte_index(&self.reason, self.cursor);
@@ -269,6 +271,14 @@ mod tests {
         p.handle_key(key(KeyCode::Right));
         p.handle_key(key(KeyCode::Delete));
         assert_eq!(p.reason, "hllo");
+    }
+
+    #[test]
+    fn the_cap_counts_an_emoji_twice_as_the_request_does() {
+        let mut p = FlagPrompt::new("post");
+        p.paste(&"\u{1F680}".repeat(300));
+        assert_eq!(p.len(), MAX_FLAG_REASON);
+        assert_eq!(p.reason.chars().count(), MAX_FLAG_REASON / 2);
     }
 
     #[test]

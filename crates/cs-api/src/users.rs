@@ -216,7 +216,7 @@ impl Client {
     /// § Get User Profile). Apprenticeships are not on the profile at all; they
     /// come from [`Client::list_user_guilds`].
     pub async fn get_profile(&self, username: &str) -> Result<User> {
-        let path = format!("/v1/users/{username}");
+        let path = format!("/v1/users/{}", crate::client::seg(username)?);
         self.request::<User, ()>(EndpointKey::UsersGet, Method::GET, &path, &[], None)
             .await
     }
@@ -253,7 +253,7 @@ impl Client {
     ///
     /// Rate limit: 30/min.
     pub async fn list_user_guilds(&self, username: &str) -> Result<Vec<UserGuild>> {
-        let path = format!("/v1/users/{username}/guilds");
+        let path = format!("/v1/users/{}/guilds", crate::client::seg(username)?);
         self.request::<Vec<UserGuild>, ()>(
             EndpointKey::UsersListGuilds,
             Method::GET,
@@ -276,7 +276,7 @@ impl Client {
         if let Some(c) = cursor {
             query.push(("cursor", c.to_string()));
         }
-        let path = format!("/v1/users/{username}/posts");
+        let path = format!("/v1/users/{}/posts", crate::client::seg(username)?);
         self.request_page(EndpointKey::UsersListPosts, Method::GET, &path, &query)
             .await
     }
@@ -293,7 +293,7 @@ impl Client {
         if let Some(c) = cursor {
             query.push(("cursor", c.to_string()));
         }
-        let path = format!("/v1/users/{username}/replies");
+        let path = format!("/v1/users/{}/replies", crate::client::seg(username)?);
         self.request_page(EndpointKey::UsersListReplies, Method::GET, &path, &query)
             .await
     }
@@ -310,7 +310,7 @@ impl Client {
     /// [`time_until_writable`](Client::time_until_writable) with
     /// [`EndpointKey::UsersPoke`] to show the wait instead of blocking on it.
     pub async fn poke_user(&self, username: &str) -> Result<PokeResponse> {
-        let path = format!("/v1/users/{username}/poke");
+        let path = format!("/v1/users/{}/poke", crate::client::seg(username)?);
         match self
             .request::<PokeResponse, ()>(EndpointKey::UsersPoke, Method::POST, &path, &[], None)
             .await

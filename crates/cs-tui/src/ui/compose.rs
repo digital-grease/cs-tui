@@ -822,7 +822,7 @@ impl ComposeScreen {
         }
         if self.kind.has_title() {
             let t = self.title_input.trim();
-            if t.chars().count() > 100 {
+            if cs_api::text_len(t) > 100 {
                 self.error = Some("title must be ≤100 characters".into());
                 return ComposeIntent::None;
             }
@@ -834,7 +834,7 @@ impl ComposeScreen {
                 // pre-check 100 and say so, so a 75-character slug passed the
                 // confirm screen and was then refused a step later by cs-api,
                 // which has always had it right.
-                if s.chars().count() > 60 {
+                if cs_api::text_len(s) > 60 {
                     self.error = Some("slug must be ≤60 characters".into());
                     return ComposeIntent::None;
                 }
@@ -850,15 +850,16 @@ impl ComposeScreen {
             // `events` is the server's (v0.9.8) and never sent, so it does not
             // count against the three.
             let parsed = without_events_topic(&self.parse_topics());
-            if parsed.len() > 3 {
-                self.error = Some("at most 3 topics allowed".into());
-                return ComposeIntent::None;
-            }
-            for t in &parsed {
-                if t.chars()
-                    .any(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != '_')
-                {
-                    self.error = Some(format!("topic {t:?} must be lowercase a-z 0-9 _"));
+            // An edit that leaves the published topics alone does not send
+            // them (`entry_edit`), so they are not this client's to judge:
+            // whatever the server once accepted must not lock the edit out.
+            let untouched = self
+                .kind
+                .entry_original()
+                .is_some_and(|original| original.topics == parsed);
+            if !untouched {
+                if let Err(e) = cs_api::validate_topics(&parsed) {
+                    self.error = Some(validation_text(&e));
                     return ComposeIntent::None;
                 }
             }
@@ -974,7 +975,7 @@ impl ComposeScreen {
         if title.is_empty() {
             return Ok(None);
         }
-        if title.chars().count() > MAX_EVENT_TITLE_LEN {
+        if cs_api::text_len(title) > MAX_EVENT_TITLE_LEN {
             return Err(format!(
                 "event title must be ≤{MAX_EVENT_TITLE_LEN} characters"
             ));
@@ -997,7 +998,7 @@ impl ComposeScreen {
         let location = Some(self.event_where_input.trim().to_string()).filter(|l| !l.is_empty());
         if location
             .as_deref()
-            .is_some_and(|l| l.chars().count() > MAX_EVENT_LOCATION_LEN)
+            .is_some_and(|l| cs_api::text_len(l) > MAX_EVENT_LOCATION_LEN)
         {
             return Err(format!(
                 "event location must be ≤{MAX_EVENT_LOCATION_LEN} characters"
@@ -1636,7 +1637,7 @@ fn parse_track_line(input: &str) -> Result<Option<Attachment>, String> {
         ("title", title, MAX_AUDIO_TITLE_LEN),
         ("genre", genre, MAX_AUDIO_GENRE_LEN),
     ] {
-        if value.chars().count() > max {
+        if cs_api::text_len(value) > max {
             return Err(format!("track {label} must be ≤{max} characters"));
         }
     }
@@ -2297,6 +2298,34 @@ mod tests {
             s.error
         );
         assert!(s.entry_edit().unwrap().event.is_skip());
+    }
+
+    #[test]
+    fn a_topic_needs_only_to_be_lowercase() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "hi".into());
+        s.topics_input = "hip-hop, café".into();
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter, KeyModifiers::empty())),
+            ComposeIntent::Submit,
+            "{:?}",
+            s.error
+        );
+    }
+
+    #[test]
+    fn published_topics_left_alone_never_block_an_edit() {
+        // Whatever the server once accepted is not this client's to judge
+        // when the edit does not send it.
+        let mut entry = published_entry(Some("Old Title"));
+        entry.topics = vec!["Shouty".into()];
+        let mut s = ComposeScreen::from_entry(&entry, "a new body".into());
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter, KeyModifiers::empty())),
+            ComposeIntent::Submit,
+            "{:?}",
+            s.error
+        );
+        assert_eq!(s.entry_edit().unwrap().topics, None);
     }
 
     #[test]

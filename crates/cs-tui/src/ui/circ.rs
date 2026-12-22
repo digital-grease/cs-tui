@@ -1,4 +1,4 @@
-//! cIRC screen: multi-user chat rooms (API v0.8.4).
+//! cIRC screen: multi-user chat rooms (API v0.9.8).
 //!
 //! Structurally a sibling of [`super::cmail`]: a room list, then a room view with
 //! a message list, an inline composer (optimistic send), and live RTDB updates.
@@ -134,6 +134,16 @@ fn local_notice(text: &str, timestamp: i64) -> CircMessage {
         timestamp,
         extras: MessageExtras::default(),
     }
+}
+
+/// Whether a patch for a message this client does not hold carries enough to
+/// be that message: its sender and its time. Anything less is a fragment of a
+/// message that scrolled out of reach, and inserting it would show a nameless
+/// line. A patch that deletes is never a new message.
+fn patch_is_a_new_message(patch: &cs_api::CircMessagePatch) -> bool {
+    patch.timestamp.is_some()
+        && (patch.username.is_some() || patch.user_id.is_some())
+        && patch.deleted != Some(true)
 }
 
 /// Whether this row is a local notice rather than something someone posted.
@@ -822,6 +832,12 @@ impl CircScreen {
                         continue;
                     }
                     match messages.items.iter_mut().find(|m| m.id == message.id) {
+                        // A delete cannot be undone (§ Delete Your Message), so
+                        // a copy from before it, such as a poll that left before
+                        // the delete landed, must not bring the text back.
+                        Some(existing) if existing.extras.deleted && !message.extras.deleted => {
+                            continue;
+                        }
                         Some(existing) => *existing = message,
                         None => messages.items.push(message),
                     }
@@ -830,6 +846,18 @@ impl CircScreen {
                 CircMessageUpdate::Partial { id, patch } => {
                     if let Some(existing) = messages.items.iter_mut().find(|m| m.id == id) {
                         patch.apply_to(existing);
+                        changed = true;
+                    } else if patch_is_a_new_message(&patch) {
+                        // § Reading a room in real time: "each new message is
+                        // another put/patch". A patch for a message not held
+                        // that names its sender and its time is that message,
+                        // not a fragment to drop.
+                        let mut message = CircMessage {
+                            id,
+                            ..CircMessage::default()
+                        };
+                        patch.apply_to(&mut message);
+                        messages.items.push(message);
                         changed = true;
                     }
                 }
@@ -942,6 +970,19 @@ impl CircScreen {
                     if let Some(existing) = roster.entries.iter_mut().find(|e| e.user_id == user_id)
                     {
                         patch.apply_to(existing);
+                    } else if patch
+                        .username
+                        .as_deref()
+                        .is_some_and(|u| !u.trim().is_empty())
+                    {
+                        // Somebody this client has not seen yet, arriving as a
+                        // patch that names them: they are in the room.
+                        let mut entry = CircPresenceEntry {
+                            user_id,
+                            ..CircPresenceEntry::default()
+                        };
+                        patch.apply_to(&mut entry);
+                        roster.entries.push(entry);
                     }
                 }
                 CircPresenceUpdate::Removed { user_id } => {
@@ -4114,6 +4155,59 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_copy_never_brings_a_deleted_message_back() {
+        // § Delete Your Message: a delete is permanent. A whole copy taken
+        // before it (a poll in flight, a replayed `put`) must not undo it.
+        let mut s = open("general");
+        s.apply_messages(
+            "general",
+            true,
+            Ok((vec![message("m1", "neo", "secret plans", 1_000)], None)),
+        );
+        s.apply_deleted("general", "m1");
+        s.apply_live(
+            "general",
+            vec![full(message("m1", "neo", "secret plans", 1_000))],
+        );
+        assert!(held(&s)[0].extras.deleted, "the tombstone stays");
+        assert!(
+            !render_rows(&s, 12)
+                .iter()
+                .any(|r| r.contains("secret plans")),
+            "and the text stays gone"
+        );
+    }
+
+    #[test]
+    fn a_new_message_arriving_as_a_patch_is_shown() {
+        // § Reading a room in real time: "each new message is another
+        // put/patch". A patch for an unheld id that names its sender and time
+        // is the message itself.
+        let mut s = open("general");
+        s.apply_messages("general", true, Ok((vec![], None)));
+        s.apply_live(
+            "general",
+            vec![CircMessageUpdate::Partial {
+                id: "m2".into(),
+                patch: CircMessagePatch {
+                    user_id: Some("u1".into()),
+                    username: Some("trinity".into()),
+                    content: Some("follow the white rabbit".into()),
+                    timestamp: Some(2_000),
+                    ..CircMessagePatch::default()
+                },
+            }],
+        );
+        let items = held(&s);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "m2");
+        assert_eq!(items[0].username, "trinity");
+        assert!(render_rows(&s, 12)
+            .iter()
+            .any(|r| r.contains("white rabbit")));
+    }
+
+    #[test]
     fn live_merge_orders_same_millisecond_messages_by_id() {
         // Two messages stamped the same millisecond must land in one stable
         // order, whichever of the REST poll and the live stream saw them first.
@@ -5340,6 +5434,41 @@ mod tests {
             "the handle survives a patch:\n{joined}"
         );
         assert!(joined.contains('★'), "so does the admin flag:\n{joined}");
+    }
+
+    #[test]
+    fn someone_new_arriving_as_a_presence_patch_joins_the_roster() {
+        let mut s = open("general");
+        let now = now_ms();
+        s.apply_room_users("general", Ok(vec![]));
+        s.apply_presence_updates(
+            "general",
+            vec![CircPresenceUpdate::Partial {
+                user_id: "u9".into(),
+                patch: cs_api::CircPresencePatch {
+                    username: Some("morpheus".into()),
+                    online: Some(true),
+                    last_seen: Some(now),
+                    last_activity: Some(now),
+                    ..cs_api::CircPresencePatch::default()
+                },
+            }],
+        );
+        // A heartbeat for someone never seen names nobody: still dropped.
+        s.apply_presence_updates(
+            "general",
+            vec![CircPresenceUpdate::Partial {
+                user_id: "u10".into(),
+                patch: cs_api::CircPresencePatch {
+                    last_seen: Some(now),
+                    ..cs_api::CircPresencePatch::default()
+                },
+            }],
+        );
+        s.handle_key(ctrl(KeyCode::Char('u')));
+        let joined = render_rows_wide(&s, 80, 14).join("\n");
+        assert!(joined.contains("morpheus"), "roster:\n{joined}");
+        assert!(!joined.contains("nobody here yet"), "roster:\n{joined}");
     }
 
     #[test]

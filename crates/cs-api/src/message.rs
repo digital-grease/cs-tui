@@ -50,7 +50,7 @@ pub const MAX_MESSAGE_LEN: usize = 2_048;
 /// ```
 #[must_use]
 pub fn message_len(content: &str) -> usize {
-    content.encode_utf16().count()
+    crate::types::text_len(content)
 }
 
 /// Most lines a cIRC or C-Mail message keeps (v0.9.1 § Send a Message, both

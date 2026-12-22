@@ -353,29 +353,42 @@ mod tests {
         assert_eq!(s.email, "a@b");
     }
 
+    /// What the shell actually hands the screen: an error's `user_message`.
+    fn shown(e: cs_api::ApiError) -> String {
+        e.user_message()
+    }
+
     #[test]
     fn humanize_detects_unverified_email_regardless_of_wording() {
         // Whatever wording/code prod uses, the substring "verif" drives it.
         for raw in [
-            "api Unknown (403): email not verified",
-            "api Forbidden (403): Email Not Verified",
-            "EMAIL_NOT_VERIFIED",
+            shown(cs_api::ApiError::Api {
+                code: cs_api::ErrorCode::EmailNotVerified,
+                message: "Email not verified".into(),
+                status: 403,
+            }),
+            shown(cs_api::ApiError::Api {
+                code: cs_api::ErrorCode::Unknown,
+                message: "email not verified".into(),
+                status: 403,
+            }),
         ] {
             assert!(
-                humanize_login_error(raw).starts_with("Email not verified"),
+                humanize_login_error(&raw).starts_with("Email not verified"),
                 "expected verification guidance for {raw:?}"
             );
         }
     }
 
     #[test]
-    fn humanize_maps_unauthorized_to_bad_credentials() {
+    fn humanize_maps_a_credentials_refusal_to_bad_credentials() {
+        // A refusal the server words itself (a 400 rather than a 401).
         assert_eq!(
-            humanize_login_error("unauthorized — token missing, invalid, or expired"),
-            "Incorrect email or password."
-        );
-        assert_eq!(
-            humanize_login_error("api Unauthorized (401): INVALID_LOGIN_CREDENTIALS"),
+            humanize_login_error(&shown(cs_api::ApiError::Api {
+                code: cs_api::ErrorCode::ValidationError,
+                message: "INVALID_LOGIN_CREDENTIALS".into(),
+                status: 400,
+            })),
             "Incorrect email or password."
         );
     }
@@ -383,7 +396,9 @@ mod tests {
     #[test]
     fn humanize_maps_rate_limited() {
         assert_eq!(
-            humanize_login_error("rate limited; retry after 30s"),
+            humanize_login_error(&shown(cs_api::ApiError::RateLimited {
+                retry_after_secs: 30
+            })),
             "Too many attempts. Wait a moment, then try again."
         );
     }
@@ -402,7 +417,11 @@ mod tests {
         let mut s = LoginScreen::new("a@b".into());
         s.password = "pw".into();
         s.submitting = true;
-        s.finish_submit(Err("api Unknown (403): email not verified".into()));
+        s.finish_submit(Err(shown(cs_api::ApiError::Api {
+            code: cs_api::ErrorCode::EmailNotVerified,
+            message: String::new(),
+            status: 403,
+        })));
         assert!(s
             .error
             .as_deref()

@@ -262,8 +262,50 @@ impl EditProfileScreen {
                 }
             }
         }
+        self.pair_coordinates(&mut u)?;
         u.validate()?;
         Ok(u)
+    }
+
+    /// Send the coordinates as the pair § Update Own Profile treats them as:
+    /// each is "`null` to clear (requires" the other), and setting one means
+    /// nothing without the other.
+    ///
+    /// The per-field diff above leaves an untouched coordinate out, so
+    /// changing only the latitude of a profile that has a location sent the
+    /// latitude alone and was refused, with nothing on the form the user could
+    /// do about it; clearing only one sent a lone `null`. Here an untouched
+    /// partner follows the one that changed: its current value when that one
+    /// is set, a clear when that one is cleared. Setting one and clearing the
+    /// other is a contradiction and is refused.
+    fn pair_coordinates(&self, u: &mut ProfileUpdate) -> Result<(), String> {
+        let current = |field: Field| -> Result<Patch<f64>, String> {
+            let i = Field::ALL
+                .iter()
+                .position(|f| *f == field)
+                .unwrap_or_default();
+            let v = self.fields[i].trim();
+            if self.cleared[i] || v.is_empty() {
+                return Ok(Patch::Clear);
+            }
+            v.parse()
+                .map(Patch::Set)
+                .map_err(|_| format!("{} must be a number", field.label()))
+        };
+        match (&u.location_latitude, &u.location_longitude) {
+            (Patch::Skip, Patch::Skip) => {}
+            (Patch::Set(_), Patch::Skip) => {
+                u.location_longitude = current(Field::LocationLongitude)?
+            }
+            (Patch::Skip, Patch::Set(_)) => u.location_latitude = current(Field::LocationLatitude)?,
+            (Patch::Clear, Patch::Skip) => u.location_longitude = Patch::Clear,
+            (Patch::Skip, Patch::Clear) => u.location_latitude = Patch::Clear,
+            (Patch::Set(_), Patch::Clear) | (Patch::Clear, Patch::Set(_)) => {
+                return Err("latitude and longitude are set or cleared together".into());
+            }
+            (Patch::Set(_), Patch::Set(_)) | (Patch::Clear, Patch::Clear) => {}
+        }
+        Ok(())
     }
 
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
@@ -424,12 +466,59 @@ mod tests {
         assert!(matches!(update.bio, Patch::Clear));
     }
 
+    fn index_of(field: Field) -> usize {
+        Field::ALL.iter().position(|f| *f == field).unwrap()
+    }
+
+    fn located() -> User {
+        User {
+            location_latitude: Some(10.0),
+            location_longitude: Some(20.0),
+            ..user_with(None, None)
+        }
+    }
+
+    #[test]
+    fn changing_one_coordinate_sends_the_pair() {
+        let mut s = EditProfileScreen::from_user(&located());
+        s.fields[index_of(Field::LocationLatitude)] = "11.5".into();
+        let u = s.build_update().unwrap();
+        assert_eq!(u.location_latitude, Patch::Set(11.5));
+        assert_eq!(
+            u.location_longitude,
+            Patch::Set(20.0),
+            "the partner goes along"
+        );
+    }
+
+    #[test]
+    fn clearing_one_coordinate_clears_the_pair() {
+        let mut s = EditProfileScreen::from_user(&located());
+        let lat = index_of(Field::LocationLatitude);
+        s.fields[lat].clear();
+        s.cleared[lat] = true;
+        let u = s.build_update().unwrap();
+        assert_eq!(u.location_latitude, Patch::Clear);
+        assert_eq!(u.location_longitude, Patch::Clear, "never a lone null");
+    }
+
+    #[test]
+    fn setting_one_and_clearing_the_other_is_refused() {
+        let mut s = EditProfileScreen::from_user(&located());
+        s.fields[index_of(Field::LocationLatitude)] = "11.5".into();
+        let lng = index_of(Field::LocationLongitude);
+        s.fields[lng].clear();
+        s.cleared[lng] = true;
+        assert!(s.build_update().is_err());
+    }
+
     #[test]
     fn validation_rejects_lone_latitude() {
         let u = user_with(None, None);
         let mut s = EditProfileScreen::from_user(&u);
-        s.focused = 6; // location_latitude
-        s.fields[6] = "45".into();
+        let lat = index_of(Field::LocationLatitude);
+        s.focused = lat;
+        s.fields[lat] = "45".into();
         // longitude left blank → ProfileUpdate::validate should reject
         let result = s.build_update();
         assert!(result.is_err());

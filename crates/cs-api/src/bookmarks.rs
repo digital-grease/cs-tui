@@ -196,7 +196,7 @@ impl Client {
 
     /// `DELETE /v1/bookmarks/:id` — remove a bookmark by its document id.
     pub async fn delete_bookmark(&self, bookmark_id: &str) -> Result<()> {
-        let path = format!("/v1/bookmarks/{bookmark_id}");
+        let path = format!("/v1/bookmarks/{}", crate::client::seg(bookmark_id)?);
         self.request_unit(EndpointKey::BookmarksDelete, Method::DELETE, &path, &[])
             .await
     }

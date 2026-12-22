@@ -43,7 +43,7 @@ pub struct Watch {
 impl Client {
     /// `GET /v1/posts/:id/watch` — whether you currently watch this thread.
     pub async fn watch_status(&self, post_id: &str) -> Result<bool> {
-        let path = format!("/v1/posts/{post_id}/watch");
+        let path = format!("/v1/posts/{}/watch", crate::client::seg(post_id)?);
         let r: WatchState = self
             .request::<WatchState, ()>(EndpointKey::WatchStatus, Method::GET, &path, &[], None)
             .await?;
@@ -53,7 +53,7 @@ impl Client {
     /// `POST /v1/posts/:id/watch` — start watching a thread. Idempotent; returns
     /// the resulting watch state (`true`).
     pub async fn watch_thread(&self, post_id: &str) -> Result<bool> {
-        let path = format!("/v1/posts/{post_id}/watch");
+        let path = format!("/v1/posts/{}/watch", crate::client::seg(post_id)?);
         let r: WatchState = self
             .request::<WatchState, ()>(EndpointKey::WatchCreate, Method::POST, &path, &[], None)
             .await?;
@@ -63,7 +63,7 @@ impl Client {
     /// `DELETE /v1/posts/:id/watch` — stop watching a thread. Returns the
     /// resulting watch state (`false`).
     pub async fn unwatch_thread(&self, post_id: &str) -> Result<bool> {
-        let path = format!("/v1/posts/{post_id}/watch");
+        let path = format!("/v1/posts/{}/watch", crate::client::seg(post_id)?);
         let r: WatchState = self
             .request::<WatchState, ()>(EndpointKey::WatchDelete, Method::DELETE, &path, &[], None)
             .await?;
