@@ -2,6 +2,7 @@ pub mod app;
 pub mod art;
 pub mod audio;
 pub mod bookmarks;
+pub mod cells;
 pub mod chat;
 pub mod circ;
 pub mod clipboard;
@@ -35,6 +36,8 @@ pub mod player;
 pub mod post_detail;
 pub mod profile;
 pub mod programs;
+#[cfg(test)]
+mod rendering_tests;
 pub mod search;
 pub mod settings_screen;
 pub mod shuffle;

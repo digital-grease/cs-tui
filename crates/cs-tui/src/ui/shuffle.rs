@@ -270,9 +270,15 @@ impl ShufflePool {
         Some(track)
     }
 
-    /// Drop everything (used on logout — the pool is session-scoped).
+    /// Drop every track (used on logout, since the pool was built from one
+    /// account's view). The genre comes from the config and what mpv can play
+    /// from this machine, so both outlive the session.
     pub fn clear(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            youtube_playable: self.youtube_playable,
+            genre: self.genre.take(),
+            ..Self::new()
+        };
     }
 }
 
@@ -525,5 +531,13 @@ mod tests {
         // return one constant (which would make shuffle deterministic).
         let vals: HashSet<u64> = (0..8).map(|_| entropy()).collect();
         assert!(vals.len() > 1, "entropy() returned a constant");
+    }
+
+    #[test]
+    fn the_configured_genre_survives_a_logout() {
+        let mut pool = ShufflePool::new();
+        pool.set_genre(Some("ambient".into()));
+        pool.clear();
+        assert_eq!(pool.genre(), Some("ambient"));
     }
 }

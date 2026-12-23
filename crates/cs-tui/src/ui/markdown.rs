@@ -1,10 +1,10 @@
 //! Minimal markdown → ratatui Lines renderer.
 //!
 //! Handles the subset of GitHub-flavored markdown that appears in cyberspace.online
-//! posts: headings, bold/italic, strikethrough, inline code, code blocks, unordered lists,
+//! posts: headings, bold/italic, strikethrough, inline code, code blocks, lists,
 //! blockquotes, links (the visible text, then the bare URL on its own line),
-//! soft/hard breaks, and `@mention` highlighting. Tables, footnotes, and other
-//! advanced features are rendered as plain text.
+//! soft/hard breaks, and `@mention` highlighting. HTML, tables, footnotes, and
+//! other advanced features are rendered as the text they were typed as.
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -119,6 +119,8 @@ fn push_line(line: &str, text: &mut String, marks: &mut Vec<InlineMark>) {
     let mut out = String::new();
     let mut out_marks: Vec<InlineMark> = Vec::new();
     let mut depth_paragraph = 0usize;
+    // An open link's destination, and where its label starts in `out`.
+    let mut link: Option<(String, usize)> = None;
     for ev in parser(line) {
         match ev {
             Event::Start(Tag::Paragraph) => depth_paragraph += 1,
@@ -129,8 +131,26 @@ fn push_line(line: &str, text: &mut String, marks: &mut Vec<InlineMark>) {
             Event::End(TagEnd::Emphasis) => cur.emphasis = false,
             Event::Start(Tag::Strikethrough) => cur.strikethrough = true,
             Event::End(TagEnd::Strikethrough) => cur.strikethrough = false,
-            Event::Start(Tag::Link { .. }) => cur.link = true,
-            Event::End(TagEnd::Link) => cur.link = false,
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                cur.link = true;
+                link = Some((dest_url.trim().to_string(), out.len()));
+            }
+            Event::End(TagEnd::Link) => {
+                // A label that is itself an address has to be the one the link
+                // opens. When it is not, show the one that is.
+                if let Some((url, from)) = link.take() {
+                    let label = out[from..].to_string();
+                    if !super::hyperlink::urls_in_text(&label).is_empty()
+                        && !link_suffix_redundant(&label, &url)
+                    {
+                        for c in format!(" ({url})").chars() {
+                            out.push(c);
+                            out_marks.push(cur);
+                        }
+                    }
+                }
+                cur.link = false;
+            }
             Event::Text(t) => {
                 for c in t.chars() {
                     out.push(c);
@@ -179,7 +199,9 @@ pub fn render_markdown_with(
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut current_line: Vec<Span<'static>> = Vec::new();
     let mut style_stack: Vec<Style> = vec![theme.base()];
-    let mut list_depth: u32 = 0;
+    // Every open list, with the next number of a numbered one.
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut in_code_block = false;
     let mut blockquote_depth: u32 = 0;
     // While inside an image tag, accumulate the alt text so the placeholder can
     // carry it (the alt is the only accessible description of the image), and
@@ -235,25 +257,57 @@ pub fn render_markdown_with(
                     }
                 }
             }
-            Event::Start(tag) => handle_start(
-                tag,
-                theme,
-                &mut current_line,
-                &mut out,
-                &mut style_stack,
-                &mut list_depth,
-                &mut blockquote_depth,
-            ),
-            Event::End(end) => handle_end(
-                end,
-                theme,
-                &mut current_line,
-                &mut out,
-                &mut style_stack,
-                &mut list_depth,
-                &mut blockquote_depth,
-            ),
-            Event::Text(t) => {
+            // Code keeps its lines, blank ones included, and nothing in it is a
+            // mention.
+            Event::Text(t) if in_code_block => {
+                let style = current_style(&style_stack, theme);
+                literal_lines(
+                    &t,
+                    |part| vec![Span::styled(part.to_string(), style)],
+                    &mut current_line,
+                    &mut out,
+                    blockquote_depth,
+                    theme,
+                );
+            }
+            // HTML is not interpreted here, and dropping it hid whatever its
+            // author put in it from everyone reading in a terminal.
+            Event::Html(t) => {
+                let style = current_style(&style_stack, theme);
+                literal_lines(
+                    &t,
+                    |part| mention_aware_spans(part, style, theme),
+                    &mut current_line,
+                    &mut out,
+                    blockquote_depth,
+                    theme,
+                );
+            }
+            Event::Start(tag) => {
+                in_code_block |= matches!(tag, Tag::CodeBlock(_));
+                handle_start(
+                    tag,
+                    theme,
+                    &mut current_line,
+                    &mut out,
+                    &mut style_stack,
+                    &mut lists,
+                    &mut blockquote_depth,
+                );
+            }
+            Event::End(end) => {
+                in_code_block &= !matches!(end, TagEnd::CodeBlock);
+                handle_end(
+                    end,
+                    theme,
+                    &mut current_line,
+                    &mut out,
+                    &mut style_stack,
+                    &mut lists,
+                    &mut blockquote_depth,
+                );
+            }
+            Event::Text(t) | Event::InlineHtml(t) => {
                 if let Some(alt) = &mut image_alt {
                     alt.push_str(t.as_ref());
                 } else {
@@ -314,10 +368,16 @@ pub fn content_preview(content: &str, max: usize) -> String {
         match ev {
             Event::Start(Tag::Image { .. }) => in_image = true,
             Event::End(TagEnd::Image) => in_image = false,
-            Event::Text(t) | Event::Code(t) if !in_image => text.push_str(&t),
-            Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph) => {
-                text.push(' ');
+            Event::Text(t) | Event::Code(t) | Event::Html(t) | Event::InlineHtml(t)
+                if !in_image =>
+            {
+                text.push_str(&t);
             }
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
+            ) => text.push(' '),
             _ => {}
         }
     }
@@ -345,7 +405,7 @@ fn handle_start(
     line: &mut Vec<Span<'static>>,
     out: &mut Vec<Line<'static>>,
     stack: &mut Vec<Style>,
-    list_depth: &mut u32,
+    lists: &mut Vec<Option<u64>>,
     blockquote_depth: &mut u32,
 ) {
     match tag {
@@ -370,11 +430,19 @@ fn handle_start(
             flush(line, out, *blockquote_depth, theme);
             stack.push(Style::default().fg(theme.accent));
         }
-        Tag::List(_) => *list_depth += 1,
+        Tag::List(start) => lists.push(start),
         Tag::Item => {
             flush(line, out, *blockquote_depth, theme);
-            let indent = "  ".repeat(((*list_depth).saturating_sub(1)) as usize);
-            line.push(Span::styled(format!("{indent}• "), theme.muted_style()));
+            let indent = "  ".repeat(lists.len().saturating_sub(1));
+            let marker = match lists.last_mut() {
+                Some(Some(number)) => {
+                    let marker = format!("{indent}{number}. ");
+                    *number = number.saturating_add(1);
+                    marker
+                }
+                _ => format!("{indent}• "),
+            };
+            line.push(Span::styled(marker, theme.muted_style()));
         }
         Tag::BlockQuote(_) => {
             flush(line, out, *blockquote_depth, theme);
@@ -424,7 +492,7 @@ fn handle_end(
     line: &mut Vec<Span<'static>>,
     out: &mut Vec<Line<'static>>,
     stack: &mut Vec<Style>,
-    list_depth: &mut u32,
+    lists: &mut Vec<Option<u64>>,
     blockquote_depth: &mut u32,
 ) {
     match end {
@@ -442,13 +510,15 @@ fn handle_end(
             stack.pop();
             out.push(Line::from(""));
         }
+        TagEnd::HtmlBlock => {
+            flush(line, out, *blockquote_depth, theme);
+            out.push(Line::from(""));
+        }
         TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
             stack.pop();
         }
         TagEnd::List(_) => {
-            if *list_depth > 0 {
-                *list_depth -= 1;
-            }
+            lists.pop();
             flush(line, out, *blockquote_depth, theme);
         }
         TagEnd::Item => {
@@ -462,6 +532,29 @@ fn handle_end(
             stack.pop();
         }
         _ => {}
+    }
+}
+
+/// Add text that keeps its own line breaks. A blank line is a line too, which
+/// [`flush`] would skip.
+fn literal_lines(
+    text: &str,
+    spans: impl Fn(&str) -> Vec<Span<'static>>,
+    line: &mut Vec<Span<'static>>,
+    out: &mut Vec<Line<'static>>,
+    blockquote_depth: u32,
+    theme: &Theme,
+) {
+    for (i, part) in text.split('\n').enumerate() {
+        if i > 0 {
+            if line.is_empty() {
+                line.push(Span::raw(""));
+            }
+            flush(line, out, blockquote_depth, theme);
+        }
+        if !part.is_empty() {
+            line.extend(spans(part));
+        }
     }
 }
 
@@ -903,5 +996,52 @@ mod tests {
         let text = flat_text(&lines);
         assert!(text.contains("first para"));
         assert!(text.contains("second para"));
+    }
+
+    #[test]
+    fn a_code_block_keeps_its_lines() {
+        let theme = Theme::cyber();
+        let lines = render_markdown("```\none\n\n  two @x\n```\nafter", &theme);
+        assert_eq!(flat_text(&lines), "one\n\n  two @x\n\nafter\n");
+        let quoted = render_markdown("> ```\n> one\n> two\n> ```", &theme);
+        assert_eq!(flat_text(&quoted), "│ one\n│ two\n");
+    }
+
+    #[test]
+    fn html_reads_as_it_was_typed() {
+        let theme = Theme::cyber();
+        let lines = render_markdown("a <b>bold</b> claim", &theme);
+        assert_eq!(flat_text(&lines), "a <b>bold</b> claim\n");
+        let lines = render_markdown("<div>\nhidden?\n</div>", &theme);
+        assert_eq!(flat_text(&lines).trim_end(), "<div>\nhidden?\n</div>");
+        assert_eq!(
+            content_preview("<div>hidden?</div>", 80),
+            "<div>hidden?</div>"
+        );
+    }
+
+    #[test]
+    fn a_numbered_list_keeps_its_numbers() {
+        let theme = Theme::cyber();
+        let lines = render_markdown("3. c\n4. d\n   - x\n   - y\n5. e", &theme);
+        assert_eq!(flat_text(&lines), "3. c\n4. d\n  • x\n  • y\n5. e");
+    }
+
+    #[test]
+    fn a_preview_does_not_run_blocks_together() {
+        assert_eq!(
+            content_preview("# Title\nbody\n- a\n- b", 80),
+            "Title body a b"
+        );
+    }
+
+    #[test]
+    fn a_chat_link_shows_where_it_goes_when_its_label_says_otherwise() {
+        let (text, marks) = inline_marks("[https://bank.example](https://evil.example) hi");
+        assert_eq!(text, "https://bank.example (https://evil.example) hi");
+        assert_eq!(marks.len(), text.chars().count());
+        for same in ["[docs](https://x.example)", "<https://x.example>"] {
+            assert!(!inline_marks(same).0.contains('('), "{same}");
+        }
     }
 }

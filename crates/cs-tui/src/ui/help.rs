@@ -124,6 +124,10 @@ const COMMON: &[Row] = &[
         desc: "watch / unwatch thread (post detail)",
     },
     Row {
+        keys: "J / K",
+        desc: "scroll the text of a long note (journal)",
+    },
+    Row {
         keys: "/",
         desc: "search (topics)",
     },
@@ -343,11 +347,23 @@ const CIRC_SELECT: &[Row] = &[
     },
     Row {
         keys: "v",
-        desc: "reveal a spoiler",
+        desc: "reveal a spoiler, or the original of a rewritten message; again to undo it",
     },
     Row {
         keys: "m",
         desc: "mute the author in this room",
+    },
+    Row {
+        keys: "y",
+        desc: "copy the message",
+    },
+    Row {
+        keys: "p",
+        desc: "open the author's profile",
+    },
+    Row {
+        keys: "c",
+        desc: "start a C-Mail conversation with the author",
     },
     Row {
         keys: "Esc",
@@ -370,7 +386,7 @@ const CMAIL: &[Row] = &[
     },
     Row {
         keys: "v",
-        desc: "reveal a spoiler",
+        desc: "reveal a spoiler, or the original of a rewritten message; again to undo it",
     },
     Row {
         keys: "",

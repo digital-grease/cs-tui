@@ -63,6 +63,8 @@ pub enum EditProfileIntent {
 
 #[derive(Debug)]
 pub struct EditProfileScreen {
+    /// See [`super::compose::next_form_id`].
+    pub id: u64,
     pub fields: [String; 8],
     /// `true` for fields the user explicitly cleared (will be sent as `null`).
     pub cleared: [bool; 8],
@@ -90,6 +92,7 @@ impl EditProfileScreen {
         let fields = std::array::from_fn(|i| initial[i].clone().unwrap_or_default());
         let cursor = fields[0].chars().count();
         Self {
+            id: super::compose::next_form_id(),
             fields,
             cleared: [false; 8],
             initial,
@@ -112,28 +115,23 @@ impl EditProfileScreen {
         self.error = None;
     }
 
-    /// Insert a char at the cursor (char-aware so multibyte text is safe).
-    fn insert_char(&mut self, c: char) {
+    /// Insert text at the cursor (char-aware so multibyte text is safe).
+    fn insert(&mut self, text: &str) {
         let f = &mut self.fields[self.focused];
-        let byte = f
-            .char_indices()
-            .nth(self.cursor)
-            .map_or(f.len(), |(b, _)| b);
-        f.insert(byte, c);
-        self.cursor += 1;
+        f.insert_str(super::input::byte_index(f, self.cursor), text);
+        self.cursor += text.chars().count();
         self.cleared[self.focused] = false;
         self.error = None;
     }
 
     /// Insert bracketed-paste text at the cursor, newlines collapsed to spaces
-    /// (profile fields are single-line). Keeps the cursor/clear bookkeeping
-    /// consistent by routing through `insert_char`.
+    /// (profile fields are single-line).
     pub fn paste_into_focused(&mut self, text: &str) {
         if self.submitting {
             return;
         }
-        for c in super::input::collapse_newlines(text).chars() {
-            self.insert_char(c);
+        if !text.is_empty() {
+            self.insert(&super::input::collapse_newlines(text));
         }
     }
 
@@ -154,11 +152,13 @@ impl EditProfileScreen {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> EditProfileIntent {
-        if self.submitting {
-            return EditProfileIntent::None;
-        }
+        // Before the check below, so a save that hangs cannot take the quit key
+        // with it.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return EditProfileIntent::Quit;
+        }
+        if self.submitting {
+            return EditProfileIntent::None;
         }
         // Ctrl+D submits.
         if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -185,7 +185,9 @@ impl EditProfileScreen {
                 self.cursor = 0;
                 self.error = None;
             }
-            KeyCode::Char(c) => self.insert_char(c),
+            KeyCode::Char(c) if !super::input::is_chord(&key) => {
+                self.insert(c.encode_utf8(&mut [0; 4]));
+            }
             _ => {}
         }
         EditProfileIntent::None
@@ -221,7 +223,7 @@ impl EditProfileScreen {
         for (i, field) in Field::ALL.iter().enumerate() {
             let v = self.fields[i].trim().to_string();
             let cleared = self.cleared[i];
-            let initial = self.initial[i].as_deref().unwrap_or("");
+            let initial = self.initial[i].as_deref().unwrap_or("").trim();
 
             // Skip if unchanged from initial value and not explicitly cleared.
             let unchanged = !cleared && v == initial;
@@ -602,5 +604,30 @@ mod tests {
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty())); // to bio
         assert_eq!(s.focused, 1);
         assert_eq!(s.cursor, "longer bio".chars().count());
+    }
+
+    #[test]
+    fn a_stored_line_break_at_the_end_is_not_a_change() {
+        let mut s = EditProfileScreen::from_user(&user_with(Some("Me "), Some("hello\n")));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter, KeyModifiers::empty())),
+            EditProfileIntent::Cancel
+        );
+    }
+
+    #[test]
+    fn a_chord_types_nothing_and_ctrl_c_quits_a_hanging_save() {
+        let mut s = EditProfileScreen::from_user(&user_with(None, None));
+        s.handle_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(s.fields[0], "");
+        s.paste_into_focused("a\nb");
+        s.handle_key(key(KeyCode::Left, KeyModifiers::empty()));
+        s.paste_into_focused("漢");
+        assert_eq!((s.fields[0].as_str(), s.cursor), ("a 漢b", 3));
+        s.submitting = true;
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            EditProfileIntent::Quit
+        );
     }
 }

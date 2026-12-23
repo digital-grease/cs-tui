@@ -197,14 +197,24 @@ impl SettingsScreen {
         }
     }
 
+    /// Show the server's settings. The first load fills every row; a re-read
+    /// after a save fills only the rows the reader has not changed since, and
+    /// one that fails leaves the screen as it is (the save itself went through).
+    /// A first load that fails leaves nothing to edit: rows showing defaults
+    /// would be saved over whatever the account really has.
     pub fn apply_loaded(&mut self, result: Result<Settings, String>) {
+        let reread = self.loaded;
         self.loading = false;
-        self.loaded = true;
         match result {
+            Err(_) if reread => {}
             Ok(s) => {
+                self.loaded = true;
                 // Keyed rather than positional, so a row added to `FIELDS` can
                 // never shift a value onto its neighbour.
                 for (i, field) in FIELDS.iter().enumerate() {
+                    if reread && self.dirty[i] {
+                        continue;
+                    }
                     match field.key {
                         "filterNSFW" => self.bools[i] = s.filter_nsfw,
                         "showFollowerCount" => self.bools[i] = s.show_follower_count,
@@ -246,7 +256,9 @@ impl SettingsScreen {
                         _ => {}
                     }
                 }
-                self.dirty = [false; FIELD_COUNT];
+                if !reread {
+                    self.dirty = [false; FIELD_COUNT];
+                }
                 self.error = None;
             }
             Err(msg) => self.error = Some(msg),
@@ -749,5 +761,40 @@ mod tests {
         assert_eq!(s.focused, 0);
         s.handle_key(key(KeyCode::Tab, KeyModifiers::empty()));
         assert_eq!(s.focused, 1);
+    }
+
+    #[test]
+    fn a_reread_after_a_save_keeps_what_was_toggled_meanwhile() {
+        let mut s = SettingsScreen::new();
+        s.apply_loaded(Ok(Settings::default()));
+        let i = idx("filterNSFW");
+        s.focused = i;
+        s.handle_key(key(KeyCode::Char(' '), KeyModifiers::empty()));
+        let mine = s.bools[i];
+        s.apply_loaded(Ok(Settings {
+            filter_nsfw: mine.map(|v| !v),
+            show_follower_count: Some(false),
+            ..Settings::default()
+        }));
+        assert_eq!((s.bools[i], s.dirty[i]), (mine, true));
+        assert_eq!(
+            s.bools[idx("showFollowerCount")],
+            Some(false),
+            "the rest follows"
+        );
+    }
+
+    #[test]
+    fn a_failed_first_load_offers_nothing_to_save() {
+        let mut s = SettingsScreen::new();
+        s.apply_loaded(Err("offline".into()));
+        s.handle_key(key(KeyCode::Char(' '), KeyModifiers::empty()));
+        let intent = s.handle_key(key(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!(intent, SettingsIntent::None);
+        assert!(s.dirty.iter().all(|d| !d));
+        assert_eq!(s.error.as_deref(), Some("offline"));
+        // The next answer fills it in.
+        s.apply_loaded(Ok(Settings::default()));
+        assert!(s.loaded && s.error.is_none());
     }
 }

@@ -60,7 +60,7 @@ pub struct CircRoom {
     #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
     /// Milliseconds since Unix epoch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::notifications::lenient_epoch_ms")]
     pub last_message_at: Option<i64>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub sort_order: i64,
@@ -396,7 +396,7 @@ pub struct CircRoomUser {
     /// Milliseconds since Unix epoch, or `None` when their client doesn't
     /// report activity at all. `None` is not "idle forever", it means "treat
     /// them as active".
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::notifications::lenient_epoch_ms")]
     pub last_activity: Option<i64>,
 }
 

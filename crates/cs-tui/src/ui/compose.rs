@@ -17,6 +17,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -31,7 +32,7 @@ use cs_api::{
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -147,6 +148,8 @@ pub enum ComposeKind {
     NewNote,
     UpdateNote {
         note_id: String,
+        /// The note's topics when the edit began.
+        topics: Vec<String>,
     },
     /// A new thread in a guild's forum.
     GuildThread {
@@ -187,6 +190,17 @@ impl ComposeKind {
         Self::EditReply {
             reply_id: reply.reply_id.clone(),
             original_content: reply.content.clone(),
+        }
+    }
+
+    /// Whether `other` is about the same thing: the same post, note or thread,
+    /// whatever snapshot of it the two were opened on.
+    pub fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::EditEntry { post_id: a, .. }, Self::EditEntry { post_id: b, .. })
+            | (Self::EditReply { reply_id: a, .. }, Self::EditReply { reply_id: b, .. })
+            | (Self::UpdateNote { note_id: a, .. }, Self::UpdateNote { note_id: b, .. }) => a == b,
+            _ => self == other,
         }
     }
 
@@ -374,7 +388,7 @@ impl ComposeKind {
             Self::NewEntry => " cs-tui • new post ".to_string(),
             Self::Reply { post_id, .. } => format!(" cs-tui • reply to {post_id} "),
             Self::NewNote => " cs-tui • new note ".to_string(),
-            Self::UpdateNote { note_id } => format!(" cs-tui • edit note {note_id} "),
+            Self::UpdateNote { note_id, .. } => format!(" cs-tui • edit note {note_id} "),
             Self::GuildThread { guild_slug } => {
                 format!(" cs-tui • new thread in {guild_slug} ")
             }
@@ -430,8 +444,17 @@ pub enum ComposeIntent {
     None,
 }
 
+/// An id no other form of this run has, so the answer to a submit can find the
+/// form it came from.
+pub fn next_form_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub struct ComposeScreen {
+    /// See [`next_form_id`].
+    pub id: u64,
     pub kind: ComposeKind,
     pub content: String,
     pub title_input: String,
@@ -510,6 +533,7 @@ impl ComposeScreen {
             .map(EventInputs::from_event);
         let event = event_prefill.clone().unwrap_or_default();
         Self {
+            id: next_form_id(),
             kind,
             content,
             title_input,
@@ -550,11 +574,11 @@ impl ComposeScreen {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ComposeIntent {
-        if self.submitting {
-            return ComposeIntent::None;
-        }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return ComposeIntent::Quit;
+        }
+        if self.submitting {
+            return ComposeIntent::None;
         }
         if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return self.try_submit();
@@ -582,7 +606,7 @@ impl ComposeScreen {
                     field.pop();
                 }
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !super::input::is_chord(&key) => {
                 if let Some(field) = self.focused_text_mut() {
                     field.push(c);
                 }
@@ -727,14 +751,16 @@ impl ComposeScreen {
     pub fn entry_edit(&self) -> Option<EntryEdit> {
         let original = self.kind.entry_original()?;
         let mut edit = EntryEdit::default();
-        if self.content != original.content {
+        if !same_text(&self.content, &original.content) {
             edit.content = Some(self.content.clone());
         }
         let title = self.title_input.trim();
-        match (title.is_empty(), original.title.as_deref()) {
+        match (title.is_empty(), original.title.as_deref().map(str::trim)) {
             // Cleared a title that was set: a removal, not an omission.
-            (true, Some(_)) => edit.title = Some(TitleEdit::Remove),
-            (true, None) => {}
+            (true, Some(previous)) if !previous.is_empty() => {
+                edit.title = Some(TitleEdit::Remove);
+            }
+            (true, _) => {}
             (false, previous) => {
                 if previous != Some(title) {
                     edit.title = Some(TitleEdit::Set(title.to_string()));
@@ -802,7 +828,7 @@ impl ComposeScreen {
             ComposeKind::EditEntry { .. } => self.entry_edit().is_some_and(|edit| !edit.is_empty()),
             ComposeKind::EditReply {
                 original_content, ..
-            } => self.content != *original_content,
+            } => !same_text(&self.content, original_content),
             _ => true,
         }
     }
@@ -822,7 +848,13 @@ impl ComposeScreen {
         }
         if self.kind.has_title() {
             let t = self.title_input.trim();
-            if cs_api::text_len(t) > 100 {
+            // Like the topics below: a title left as published is not sent, so
+            // whatever its length it must not lock the rest of the edit out.
+            let untouched = self
+                .kind
+                .entry_original()
+                .is_some_and(|o| o.title.as_deref().unwrap_or_default().trim() == t);
+            if !untouched && cs_api::text_len(t) > 100 {
                 self.error = Some("title must be ≤100 characters".into());
                 return ComposeIntent::None;
             }
@@ -852,11 +884,14 @@ impl ComposeScreen {
             let parsed = without_events_topic(&self.parse_topics());
             // An edit that leaves the published topics alone does not send
             // them (`entry_edit`), so they are not this client's to judge:
-            // whatever the server once accepted must not lock the edit out.
-            let untouched = self
-                .kind
-                .entry_original()
-                .is_some_and(|original| original.topics == parsed);
+            // whatever the server once accepted must not lock the edit out. A
+            // note's go back as they came, which is the server's own list.
+            let untouched = match &self.kind {
+                ComposeKind::UpdateNote { topics, .. } => *topics == parsed,
+                kind => kind
+                    .entry_original()
+                    .is_some_and(|original| original.topics == parsed),
+            };
             if !untouched {
                 if let Err(e) = cs_api::validate_topics(&parsed) {
                     self.error = Some(validation_text(&e));
@@ -1377,10 +1412,12 @@ impl ComposeScreen {
         }
 
         // Body preview
-        let preview = Paragraph::new(self.content.clone())
-            .wrap(Wrap { trim: false })
-            .style(theme.base());
-        frame.render_widget(preview, layout[body_idx]);
+        let body: Vec<Line<'_>> = self
+            .content
+            .lines()
+            .map(|l| Line::from(Span::styled(l, theme.base())))
+            .collect();
+        super::hyperlink::render_linked_paragraph(frame, layout[body_idx], &body, 0, false);
 
         // Topics
         if self.kind.has_topics() {
@@ -1549,6 +1586,19 @@ impl ComposeScreen {
         };
         frame.render_widget(Paragraph::new(status), layout[status_idx]);
     }
+}
+
+/// Whether two bodies read the same: line endings and trailing line breaks
+/// aside, which an editor changes without being asked. An external one ends the
+/// file with a newline, and the built-in one keeps every break as `\n`, so
+/// opening a post and closing it again used to publish an edit.
+fn same_text(a: &str, b: &str) -> bool {
+    let plain = |s: &str| {
+        super::input::normalize_line_breaks(s)
+            .trim_end_matches('\n')
+            .to_string()
+    };
+    plain(a) == plain(b)
 }
 
 /// What a local validation refusal from cs-api says, without the
@@ -3024,5 +3074,52 @@ mod tests {
         let out = render_to_string(&ComposeScreen::new(ComposeKind::NewEntry, "hi".into()));
         assert!(out.contains("blank = auto"));
         assert!(!out.contains("fixed once published"));
+    }
+
+    #[test]
+    fn an_entry_left_as_it_was_is_not_an_edit() {
+        let mut entry = published_entry(None);
+        entry.content = "one\r\ntwo".into();
+        entry.title = Some("Title ".into());
+        for content in ["one\r\ntwo", "one\ntwo", "one\ntwo\n"] {
+            let s = ComposeScreen::from_entry(&entry, content.into());
+            let edit = s.entry_edit().expect("an entry edit");
+            assert!(edit.is_empty(), "{content:?}: {edit:?}");
+        }
+        let s = ComposeScreen::from_entry(&entry, "one\ntwo\nthree".into());
+        assert!(s.entry_edit().expect("an entry edit").content.is_some());
+    }
+
+    #[test]
+    fn a_title_or_topics_the_reader_left_alone_never_block_the_edit() {
+        let ctrl_d = key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let mut entry = published_entry(None);
+        entry.title = Some("t".repeat(400));
+        let mut s = ComposeScreen::from_entry(&entry, "a new body".into());
+        assert_eq!(s.handle_key(ctrl_d), ComposeIntent::Submit, "{:?}", s.error);
+
+        let topics: Vec<String> = ["Rust", "a", "b", "c"].map(String::from).to_vec();
+        let note = || ComposeKind::UpdateNote {
+            note_id: "n".into(),
+            topics: topics.clone(),
+        };
+        let mut s = ComposeScreen::new(note(), "a new body".into());
+        s.topics_input = topics.join(", ");
+        assert_eq!(s.handle_key(ctrl_d), ComposeIntent::Submit, "{:?}", s.error);
+        // Changed, they are checked like any other.
+        let mut s = ComposeScreen::new(note(), "a new body".into());
+        s.topics_input = "Rust, a, b, c, d".into();
+        assert_eq!(s.handle_key(ctrl_d), ComposeIntent::None);
+        assert!(s.error.is_some());
+    }
+
+    #[test]
+    fn a_ctrl_chord_types_nothing_into_a_field() {
+        let mut s = ComposeScreen::new(ComposeKind::NewEntry, "x".into());
+        s.handle_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(s.title_input, "");
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        s.handle_key(key(KeyCode::Char('@'), altgr));
+        assert_eq!(s.title_input, "@");
     }
 }

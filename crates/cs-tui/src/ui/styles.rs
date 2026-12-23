@@ -74,8 +74,8 @@ use std::borrow::Cow;
 use cs_api::MessageStyle;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use unicode_width::UnicodeWidthChar;
 
+use super::cells;
 use super::theme::Theme;
 
 /// The glyph an unrevealed `spoiler` is masked with.
@@ -377,11 +377,7 @@ pub fn styled_spans_at(
             // width* rather than its character count: a wide glyph occupies two
             // columns, so one space per character would make the blank phase
             // narrower than the visible one and the row would twitch.
-            let cols: usize = text
-                .chars()
-                .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-                .sum();
-            return vec![Span::styled(" ".repeat(cols), base)];
+            return vec![Span::styled(" ".repeat(cells::width(text)), base)];
         }
     }
     // Both `wave` and `glitch` once animated by flipping the case of scattered
@@ -410,12 +406,13 @@ pub fn styled_spans_at(
     if !rainbow && !per_cell {
         return vec![Span::styled(text.to_string(), style)];
     }
-    // One span per character, so per-cell colour and per-cell motion compose:
+    // One span per glyph, so per-cell colour and per-cell motion compose:
     // a `rainbow+wave` message keeps its colours and gains the travelling
-    // crest.
-    text.chars()
+    // crest. Per glyph and not per character: an emoji built of several
+    // characters would come apart into each of them.
+    cells::graphemes(text)
         .enumerate()
-        .map(|(i, c)| {
+        .map(|(i, glyph)| {
             let mut st = style;
             if rainbow {
                 st = st.fg(RAINBOW[i % RAINBOW.len()]);
@@ -425,7 +422,7 @@ pub fn styled_spans_at(
                     st = st.add_modifier(Modifier::BOLD);
                 }
             }
-            Span::styled(c.to_string(), st)
+            Span::styled(glyph.to_string(), st)
         })
         .collect()
 }
@@ -529,8 +526,8 @@ pub fn corrupt_spans(spans: Vec<Span<'static>>, frame: usize) -> Vec<Span<'stati
     // it is the difference between an effect and a twitch.
     let live: usize = spans
         .iter()
-        .flat_map(|s| s.content.chars())
-        .filter(|c| !c.is_whitespace())
+        .flat_map(|s| cells::graphemes(&s.content))
+        .filter(|glyph| !glyph.trim().is_empty())
         .count();
     if live == 0 {
         return spans;
@@ -543,11 +540,11 @@ pub fn corrupt_spans(spans: Vec<Span<'static>>, frame: usize) -> Vec<Span<'stati
         .map(|span| {
             let style = span.style;
             let mut out = String::with_capacity(span.content.len());
-            for ch in span.content.chars() {
-                out.push(ch);
+            for glyph in cells::graphemes(&span.content) {
+                out.push_str(glyph);
                 // Never decorate whitespace: a mark floating in a gap between
                 // words reads as a rendering fault rather than as corruption.
-                if !ch.is_whitespace() {
+                if !glyph.trim().is_empty() {
                     if glitch_hit(at, frame) || nth == forced {
                         corrupt_one(&mut out, at, frame);
                     }
@@ -628,19 +625,13 @@ fn glitch_hit(i: usize, frame: usize) -> bool {
 
 /// Mask a row for an unrevealed `spoiler`.
 ///
-/// Each character becomes as many [`SPOILER_GLYPH`]s as it occupied columns, so
+/// Each glyph becomes as many [`SPOILER_GLYPH`]s as it occupied columns, so
 /// the masked row has exactly the display width of the real one. That keeps the
 /// message the same height and the same shape whether or not it is revealed, so
 /// revealing never reflows the pane. It does leak the length of the hidden
 /// text, which is the same bargain every inline spoiler makes.
 fn mask(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        for _ in 0..UnicodeWidthChar::width(c).unwrap_or(0) {
-            out.push(SPOILER_GLYPH);
-        }
-    }
-    out
+    SPOILER_GLYPH.to_string().repeat(cells::width(text))
 }
 
 /// Fold the presentational styles into one [`Style`].

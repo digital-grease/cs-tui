@@ -38,8 +38,21 @@ pub struct Client {
 struct Inner {
     http: reqwest::Client,
     base: Url,
-    tokens: RwLock<Tokens>,
+    login: RwLock<Login>,
     limiter: EndpointLimiter,
+}
+
+/// The stored tokens and which sign-in they came from.
+///
+/// One lock holds both, so a request that waited (on the rate limiter, on a
+/// refresh, on a slow answer) can tell that the account changed meanwhile.
+/// Without that, a post queued by one account went out under the next one's
+/// token, and a late refresh wrote its token into the other's bundle.
+#[derive(Debug, Default)]
+struct Login {
+    tokens: Tokens,
+    /// Counts up whenever the bundle is replaced or cleared, not on a refresh.
+    number: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +108,7 @@ impl ClientBuilder {
             inner: Arc::new(Inner {
                 http,
                 base: self.base,
-                tokens: RwLock::new(Tokens::default()),
+                login: RwLock::new(Login::default()),
                 limiter: EndpointLimiter::new(),
             }),
         })
@@ -142,11 +155,6 @@ impl Client {
         self.inner.limiter.peek_wait(key, scope)
     }
 
-    /// Take back the rate-limiter grant a request drew, for a call the server
-    /// rejected without charging it (§ Poke a User: "A rejected poke
-    /// (`400`/`403`/`404`) doesn't count against it"). Pass the same `key` and
-    /// `scope` the request was made with. A refund with no grant to take back
-    /// does nothing, so it can never mint allowance the server never gave.
     /// Forget every spent rate-limit budget and penalty. Call it when a
     /// different account signs in: the limits are per account, so the last
     /// account's budgets would otherwise hold the new one back. Not for the
@@ -155,6 +163,11 @@ impl Client {
         self.inner.limiter.reset();
     }
 
+    /// Take back the rate-limiter grant a request drew, for a call the server
+    /// rejected without charging it (§ Poke a User: "A rejected poke
+    /// (`400`/`403`/`404`) doesn't count against it"). Pass the same `key` and
+    /// `scope` the request was made with. A refund with no grant to take back
+    /// does nothing, so it can never mint allowance the server never gave.
     pub(crate) fn refund_rate_limit(&self, key: EndpointKey, scope: Option<&str>) {
         self.inner.limiter.refund(key, scope);
     }
@@ -162,23 +175,47 @@ impl Client {
     /// Returns a clone of the current tokens. Returns the default (empty) tokens
     /// before login.
     pub async fn tokens(&self) -> Tokens {
-        self.inner.tokens.read().await.clone()
+        self.inner.login.read().await.tokens.clone()
     }
 
     /// Replace the entire token bundle. Used at login or when restoring a session.
     pub async fn set_tokens(&self, t: Tokens) {
-        *self.inner.tokens.write().await = t;
+        let mut login = self.inner.login.write().await;
+        login.tokens = t;
+        login.number += 1;
+    }
+
+    /// The number of the current sign-in, for [`Self::tokens_of`].
+    pub(crate) async fn login_number(&self) -> u64 {
+        self.inner.login.read().await.number
+    }
+
+    /// The tokens of sign-in `number`, or [`ApiError::SignedOut`] once that
+    /// sign-in is over.
+    pub(crate) async fn tokens_of(&self, number: u64) -> Result<Tokens> {
+        let login = self.inner.login.read().await;
+        if login.number != number {
+            return Err(ApiError::SignedOut);
+        }
+        Ok(login.tokens.clone())
     }
 
     /// Update just the short-lived auth fields returned by `/v1/auth/refresh`.
-    /// The `refresh_token` itself is preserved.
-    pub async fn update_id_token(
+    /// The `refresh_token` itself is preserved. Refused with
+    /// [`ApiError::SignedOut`] when sign-in `number` is over: the answer belongs
+    /// to an account that is no longer the one stored here.
+    pub(crate) async fn update_id_token(
         &self,
+        number: u64,
         id_token: String,
         rtdb_token: Option<String>,
         rtdb_url: Option<String>,
-    ) {
-        let mut t = self.inner.tokens.write().await;
+    ) -> Result<()> {
+        let mut login = self.inner.login.write().await;
+        if login.number != number {
+            return Err(ApiError::SignedOut);
+        }
+        let t = &mut login.tokens;
         t.id_token = id_token;
         if let Some(rt) = rtdb_token {
             t.rtdb_token = rt;
@@ -186,11 +223,12 @@ impl Client {
         if let Some(url) = rtdb_url {
             t.rtdb_url = url;
         }
+        Ok(())
     }
 
     /// Discard cached tokens. Does not call the server.
     pub async fn clear_tokens(&self) {
-        *self.inner.tokens.write().await = Tokens::default();
+        self.set_tokens(Tokens::default()).await;
     }
 
     fn url(&self, path: &str) -> Result<Url> {
@@ -338,6 +376,10 @@ impl Client {
     ///
     /// A failure of the refresh sub-request is recast by [`refresh_failure`] so
     /// it can never be mistaken for the caller's request being rejected.
+    ///
+    /// All of it runs as the sign-in current when the call was made: once that
+    /// is over the request ends with [`ApiError::SignedOut`] instead of going
+    /// out, or going out again, as whoever signed in next.
     async fn send_with_refresh<B>(
         &self,
         key: EndpointKey,
@@ -350,8 +392,9 @@ impl Client {
     where
         B: Serialize + ?Sized,
     {
+        let login = self.login_number().await;
         match self
-            .send_raw(key, scope, method.clone(), path, query, body, true)
+            .send_raw(key, scope, method.clone(), path, query, body, Some(login))
             .await
         {
             Ok(bytes) => Ok(bytes),
@@ -359,16 +402,16 @@ impl Client {
             Err(ApiError::Unauthorized) => {
                 // No refresh_token? Bubble the original 401, the caller must
                 // re-login.
-                if self.tokens().await.refresh_token.is_empty() {
+                if self.tokens_of(login).await?.refresh_token.is_empty() {
                     return Err(ApiError::Unauthorized);
                 }
                 tracing::debug!(endpoint = ?key, "id_token expired, refreshing");
-                if let Err(e) = self.refresh().await {
+                if let Err(e) = self.refresh_login(login).await {
                     return Err(refresh_failure(e));
                 }
                 // The retry draws its own grant, and `send_raw` hands that back
                 // too if it is refused just as early.
-                self.send_raw(key, scope, method, path, query, body, true)
+                self.send_raw(key, scope, method, path, query, body, Some(login))
                     .await
             }
             Err(e) => Err(e),
@@ -389,7 +432,7 @@ impl Client {
         B: Serialize + ?Sized,
     {
         let raw = self
-            .send_raw(key, None, method, path, &[], body, false)
+            .send_raw(key, None, method, path, &[], body, None)
             .await?;
         let env: Data<T> = decode_body(key, &raw)?;
         Ok(env.data)
@@ -398,7 +441,8 @@ impl Client {
     /// Low-level request: rate-limit → bearer → send → 429 backoff → response bytes.
     ///
     /// `scope` is the per-room / per-conversation id for the endpoints whose
-    /// limit has a second dimension, and `None` everywhere else.
+    /// limit has a second dimension, and `None` everywhere else. `login` is the
+    /// sign-in to send as, `None` for a request that carries no token.
     ///
     /// 401 handling is deliberately left to the caller (the auth module wraps this
     /// to retry once after `/v1/auth/refresh`). This keeps the dependency direction
@@ -414,29 +458,21 @@ impl Client {
         path: &str,
         query: &[(&str, String)],
         body: Option<&B>,
-        authenticated: bool,
+        login: Option<u64>,
     ) -> Result<Vec<u8>>
     where
         B: Serialize + ?Sized,
     {
         let mut granted = self.inner.limiter.acquire(key, scope).await;
         let result = self
-            .send_granted(
-                &mut granted,
-                key,
-                scope,
-                method,
-                path,
-                query,
-                body,
-                authenticated,
-            )
+            .send_granted(&mut granted, key, scope, method, path, query, body, login)
             .await;
         // A 401 is refused before the endpoint's handler runs, so the server
         // charged nothing and neither should the local mirror. The grant
         // handed back is this request's own (`granted` follows it through any
-        // 429 retry), not whichever happens to be newest.
-        if matches!(result, Err(ApiError::Unauthorized)) {
+        // 429 retry), not whichever happens to be newest. A request dropped
+        // because its account signed out was not sent at all.
+        if matches!(result, Err(ApiError::Unauthorized | ApiError::SignedOut)) {
             self.inner.limiter.refund_grant(key, scope, granted);
         }
         result
@@ -455,18 +491,18 @@ impl Client {
         path: &str,
         query: &[(&str, String)],
         body: Option<&B>,
-        authenticated: bool,
+        login: Option<u64>,
     ) -> Result<Vec<u8>>
     where
         B: Serialize + ?Sized,
     {
         let url = self.url(path)?;
-        let id_token = if authenticated {
-            let t = self.inner.tokens.read().await;
+        let id_token = if let Some(login) = login {
+            let t = self.tokens_of(login).await?;
             if !t.is_authenticated() {
                 return Err(ApiError::Unauthorized);
             }
-            Some(t.id_token.clone())
+            Some(t.id_token)
         } else {
             None
         };
@@ -528,6 +564,9 @@ impl Client {
                     );
                     attempt += 1;
                     tokio::time::sleep(wait).await;
+                    if let Some(login) = login {
+                        self.tokens_of(login).await?;
+                    }
                     // A retry is another request as far as the server's window
                     // is concerned, so it draws its own grant: one `acquire`
                     // must not put four requests on the wire. Taking it without
@@ -712,12 +751,23 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
 /// shapes are undocumented in the spec, so when a `serde` field/shape mismatch
 /// surfaces during live testing this puts the actual body in the log
 /// (`RUST_LOG=cs_api=debug`, or the on-disk log) so the wire types can be fixed.
+///
+/// Never for login or refresh: those bodies are the session's tokens, and the
+/// log is a plain file that gets attached to bug reports.
 fn decode_body<T: DeserializeOwned>(key: EndpointKey, raw: &[u8]) -> Result<T> {
     serde_json::from_slice(raw).map_err(|e| {
-        let snippet: String = String::from_utf8_lossy(raw).chars().take(500).collect();
+        let snippet = loggable_body(key, raw);
         tracing::warn!(endpoint = ?key, error = %e, body = %snippet, "response decode failed");
         ApiError::Decode(e)
     })
+}
+
+/// The start of a response body, as far as it may be logged.
+fn loggable_body(key: EndpointKey, raw: &[u8]) -> String {
+    if matches!(key, EndpointKey::AuthLogin | EndpointKey::AuthRefresh) {
+        return format!("<{} bytes, withheld: may hold tokens>", raw.len());
+    }
+    String::from_utf8_lossy(raw).chars().take(500).collect()
 }
 
 fn parse_error_body(status: StatusCode, body: &[u8]) -> ApiError {
@@ -764,6 +814,15 @@ fn parse_error_body(status: StatusCode, body: &[u8]) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_that_holds_tokens_is_never_logged() {
+        let raw = br#"{"data":{"idToken":"SECRET","refreshToken":7}}"#;
+        for key in [EndpointKey::AuthLogin, EndpointKey::AuthRefresh] {
+            assert!(!loggable_body(key, raw).contains("SECRET"), "{key:?}");
+        }
+        assert!(loggable_body(EndpointKey::EntriesList, b"{\"a\":1}").contains("\"a\""));
+    }
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -1024,12 +1083,15 @@ mod tests {
         .await;
         assert!(c.tokens().await.is_authenticated());
 
+        let login = c.login_number().await;
         c.update_id_token(
+            login,
             "id2".into(),
             Some("rt2".into()),
             Some("https://db2.example".into()),
         )
-        .await;
+        .await
+        .unwrap();
         let t = c.tokens().await;
         assert_eq!(t.id_token, "id2");
         assert_eq!(t.refresh_token, "r");
@@ -2063,6 +2125,122 @@ mod tests {
             limiter.live_minute_grants(EndpointKey::CmailTyping, Some("c2")),
             None,
             "but no other conversation's"
+        );
+    }
+
+    fn account(who: &str) -> Tokens {
+        Tokens {
+            id_token: format!("id-{who}"),
+            refresh_token: format!("refresh-{who}"),
+            ..Tokens::default()
+        }
+    }
+
+    /// Answers each connection in turn after its own delay.
+    async fn slow_client(
+        script: Vec<(u64, String)>,
+    ) -> (Client, std::sync::Arc<std::sync::Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for (ms, body) in script {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let raw = read_request(&mut sock).await;
+                log.lock().unwrap().push(Seen::parse(&raw));
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let c = Client::builder()
+            .base_url_str(&format!("http://{addr}"))
+            .unwrap()
+            .build()
+            .unwrap();
+        c.set_tokens(account("A")).await;
+        (c, seen)
+    }
+
+    #[tokio::test]
+    async fn a_held_write_never_goes_out_as_the_next_account() {
+        let (c, seen) = slow_client(vec![(0, ok(r#"{"postId":"p"}"#))]).await;
+        // The window is full: the third post in a minute, or a 429.
+        c.inner
+            .limiter
+            .penalise(EndpointKey::EntriesCreate, Duration::from_millis(400));
+        let held = tokio::spawn({
+            let c = c.clone();
+            async move {
+                c.create_entry(&crate::NewEntry {
+                    content: "A's private thoughts".into(),
+                    ..Default::default()
+                })
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.clear_tokens().await;
+        c.set_tokens(account("B")).await;
+        let _ = held.await;
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.is_empty(),
+            "A's post was published with {:?}: {}",
+            seen[0].header("authorization"),
+            seen[0].body
+        );
+    }
+
+    #[tokio::test]
+    async fn a_401_after_a_switch_is_not_retried_as_the_next_account() {
+        let (c, seen) = slow_client(vec![
+            (300, unauthorized()),
+            (0, refreshed("id-B2")),
+            (0, ok(r#"{"postId":"p"}"#)),
+        ])
+        .await;
+        let sent = tokio::spawn({
+            let c = c.clone();
+            async move {
+                c.create_entry(&crate::NewEntry {
+                    content: "from A".into(),
+                    ..Default::default()
+                })
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.set_tokens(account("B")).await;
+        let _ = sent.await;
+        let auths: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path() == "/v1/posts")
+            .map(|r| r.header("authorization").unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(auths, ["Bearer id-A"]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_does_not_outlive_its_login() {
+        let (c, _) = slow_client(vec![(300, refreshed("id-A2"))]).await;
+        let r = tokio::spawn({
+            let c = c.clone();
+            async move { c.refresh().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.clear_tokens().await;
+        c.set_tokens(account("B")).await;
+        let _ = r.await;
+        let t = c.tokens().await;
+        assert_eq!(
+            (t.id_token.as_str(), t.refresh_token.as_str()),
+            ("id-B", "refresh-B")
         );
     }
 }

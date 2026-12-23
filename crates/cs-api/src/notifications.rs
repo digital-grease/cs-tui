@@ -271,7 +271,9 @@ impl NotificationMetadata {
 /// float or an ISO string is read rather than failing: metadata is a
 /// decoration on the notification, and a type error here would otherwise sink
 /// the whole notifications page.
-fn lenient_epoch_ms<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+pub(crate) fn lenient_epoch_ms<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -301,16 +303,20 @@ where
 pub struct Notification {
     /// The spec field is `id` (§ Notification object); `notificationId` is
     /// read too.
-    #[serde(rename = "id", alias = "notificationId")]
+    #[serde(
+        rename = "id",
+        alias = "notificationId",
+        deserialize_with = "crate::types::null_as_default"
+    )]
     pub notification_id: String,
 
     #[serde(rename = "type")]
     pub kind: NotificationType,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub read: bool,
 
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 
     /// Actor id (denormalized so no extra lookup is needed). Optional:
@@ -498,7 +504,7 @@ impl Notification {
 #[serde(rename_all = "camelCase")]
 pub struct UnreadCount {
     /// Unread notifications. The server stops counting at 100.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub count: u32,
 
     /// Whether `count` is the true total rather than a lower bound. v0.9.0
@@ -511,7 +517,7 @@ pub struct UnreadCount {
     /// v0.8.6 answers with a plain exact count, and defaulting a bare `bool` to
     /// `false` would show every one of those users "99+" over an inbox of
     /// three.
-    #[serde(default = "exact_by_default")]
+    #[serde(default = "exact_by_default", deserialize_with = "exact_unless_false")]
     pub exact: bool,
 }
 
@@ -522,6 +528,11 @@ const UNREAD_COUNT_CAP: u32 = 100;
 /// See [`UnreadCount::exact`]: an omitted flag means an exact count.
 fn exact_by_default() -> bool {
     true
+}
+
+/// A `null` reads as absent, which means exact.
+fn exact_unless_false<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or_else(exact_by_default))
 }
 
 impl UnreadCount {
@@ -563,11 +574,11 @@ impl Default for UnreadCount {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MarkAllResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     updated: u32,
     /// True while unread notifications remain beyond the 5,000 this pass
     /// marked (API v0.8.10 § Mark All as Read).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     has_more: bool,
 }
 

@@ -20,7 +20,7 @@ const MAX_PAGE_LIMIT: u32 = 50;
 /// watch the thread. The methods below unwrap this to a bare `bool`.
 #[derive(Debug, Clone, Copy, Deserialize)]
 struct WatchState {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     watching: bool,
 }
 
@@ -29,14 +29,14 @@ struct WatchState {
 #[serde(rename_all = "camelCase")]
 pub struct Watch {
     /// Composite document id, `<userId>_<postId>`.
-    #[serde(alias = "id")]
+    #[serde(alias = "id", deserialize_with = "crate::types::null_as_default")]
     pub watch_id: String,
 
     /// The watched thread's post id.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub post_id: String,
 
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 }
 

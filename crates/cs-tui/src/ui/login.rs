@@ -79,7 +79,9 @@ impl LoginScreen {
                 self.field_mut().pop();
                 self.error = None;
             }
-            KeyCode::Char(c) => {
+            // A chord is a shortcut, never text: Ctrl+U typed a "u" into a
+            // password nobody can see.
+            KeyCode::Char(c) if !super::input::is_chord(&key) => {
                 self.field_mut().push(c);
                 self.error = None;
             }
@@ -91,11 +93,15 @@ impl LoginScreen {
     /// Insert bracketed-paste text into the focused field, newlines collapsed to
     /// spaces (these fields are single-line). Without this, enabling bracketed
     /// paste would make pasting into email/password stop working.
+    ///
+    /// A line break at the end is dropped. Copying a line out of a password
+    /// manager or a file brings one along, and as a space it was part of a
+    /// password that then came back wrong with nothing on screen to show why.
     pub fn paste_into_focused(&mut self, text: &str) {
         if self.submitting {
             return;
         }
-        let cleaned = super::input::collapse_newlines(text);
+        let cleaned = super::input::collapse_newlines(text.trim_end_matches(['\r', '\n']));
         self.field_mut().push_str(&cleaned);
         self.error = None;
     }
@@ -460,5 +466,18 @@ mod tests {
             carets, 1,
             "exactly one caret should render (focused field only)"
         );
+    }
+
+    #[test]
+    fn a_password_is_exactly_what_was_typed_or_pasted() {
+        let mut s = LoginScreen::new(String::new());
+        s.focused = Field::Password;
+        s.paste_into_focused("hunter2\r\n");
+        assert_eq!(s.password, "hunter2");
+        s.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(s.password, "hunter2", "a chord types nothing");
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        s.handle_key(KeyEvent::new(KeyCode::Char('@'), altgr));
+        assert_eq!(s.password, "hunter2@");
     }
 }

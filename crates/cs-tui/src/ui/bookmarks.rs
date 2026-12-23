@@ -35,14 +35,15 @@ pub enum BookmarksIntent {
 pub struct BookmarksScreen {
     pub list: TabState<Bookmark>,
     /// Armed by `d` when `confirm_deletes` is set; `y` then confirms.
-    pub confirming_delete: bool,
+    /// By id: the list can be re-read before the `y`.
+    pub confirming_delete: Option<String>,
 }
 
 impl BookmarksScreen {
     pub fn new() -> Self {
         Self {
             list: TabState::loading(),
-            confirming_delete: false,
+            confirming_delete: None,
         }
     }
 
@@ -51,14 +52,9 @@ impl BookmarksScreen {
             return BookmarksIntent::Quit;
         }
         // Two-step delete: `d` arms, then `y` confirms (mirrors journal/post).
-        if self.confirming_delete {
-            self.confirming_delete = false;
+        if let Some(bookmark_id) = self.confirming_delete.take() {
             if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                if let Some(b) = self.list.items.get(self.list.selected) {
-                    return BookmarksIntent::RemoveSelected {
-                        bookmark_id: b.bookmark_id.clone(),
-                    };
-                }
+                return BookmarksIntent::RemoveSelected { bookmark_id };
             }
             return BookmarksIntent::None;
         }
@@ -91,13 +87,11 @@ impl BookmarksScreen {
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(b) = self.list.items.get(self.list.selected) {
-                    if crate::config::get().confirm_deletes {
-                        self.confirming_delete = true;
-                    } else {
-                        return BookmarksIntent::RemoveSelected {
-                            bookmark_id: b.bookmark_id.clone(),
-                        };
+                    let bookmark_id = b.bookmark_id.clone();
+                    if !crate::config::get().confirm_deletes {
+                        return BookmarksIntent::RemoveSelected { bookmark_id };
                     }
+                    self.confirming_delete = Some(bookmark_id);
                 }
             }
             KeyCode::Enter => {
@@ -280,7 +274,7 @@ fn bookmark_item(b: &Bookmark, theme: &Theme) -> ListItem<'static> {
 }
 
 fn status_line<'a>(s: &'a BookmarksScreen, theme: &Theme) -> Paragraph<'a> {
-    if s.confirming_delete {
+    if s.confirming_delete.is_some() {
         return Paragraph::new(Line::from(Span::styled(
             "really remove this bookmark? y=yes, any other key=cancel",
             theme.warning_style(),
@@ -516,7 +510,7 @@ mod tests {
         s.apply_initial(Ok((vec![post_bookmark("b1", "p1")], None)));
         // With the default confirm_deletes=true, `d` only arms — no delete yet.
         assert_eq!(s.handle_key(key(KeyCode::Char('d'))), BookmarksIntent::None);
-        assert!(s.confirming_delete);
+        assert!(s.confirming_delete.is_some());
         // `y` confirms.
         let intent = s.handle_key(key(KeyCode::Char('y')));
         assert_eq!(
@@ -525,7 +519,7 @@ mod tests {
                 bookmark_id: "b1".into()
             }
         );
-        assert!(!s.confirming_delete);
+        assert!(s.confirming_delete.is_none());
     }
 
     #[test]
@@ -533,10 +527,10 @@ mod tests {
         let mut s = BookmarksScreen::new();
         s.apply_initial(Ok((vec![post_bookmark("b1", "p1")], None)));
         s.handle_key(key(KeyCode::Char('d')));
-        assert!(s.confirming_delete);
+        assert!(s.confirming_delete.is_some());
         assert_eq!(s.handle_key(key(KeyCode::Char('x'))), BookmarksIntent::None);
         assert!(
-            !s.confirming_delete,
+            s.confirming_delete.is_none(),
             "any other key cancels the confirmation"
         );
     }

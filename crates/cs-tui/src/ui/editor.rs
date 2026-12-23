@@ -10,9 +10,9 @@
 //!
 //! - The free `wrap_*` / `cursor_to_visual` / `visual_to_cursor` / `scroll_follow`
 //!   functions are the pure display geometry. They map the logical buffer to
-//!   wrapped *visual* rows at a given content width and back. Width handling
-//!   matches `text.rs` (`UnicodeWidthChar::width(ch).unwrap_or(0)`); tabs expand
-//!   to [`TAB_WIDTH`]. They own no state, so a terminal resize is correct by
+//!   wrapped *visual* rows at a given content width and back. Widths are those
+//!   of whole glyphs ([`super::cells`]), so a caret after `❤️` sits where the
+//!   heart ends. They own no state, so a terminal resize is correct by
 //!   construction: everything is re-derived from `(lines, cursor, width)` each
 //!   frame.
 //!
@@ -24,19 +24,15 @@
 
 use std::cell::Cell;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
 
+use super::cells::{self, clusters};
 use super::compose::ComposeKind;
 use super::theme::Theme;
-
-/// Display columns a tab advances to. Fixed (not elastic tab stops) so a glyph's
-/// width depends only on the glyph, which the wrap mapper relies on.
-const TAB_WIDTH: usize = 4;
 
 // ===========================================================================
 // TextBuffer — pure logical model (Task 1.1)
@@ -168,10 +164,11 @@ impl TextBuffer {
         let cleaned = super::input::normalize_line_breaks(text);
         let segs: Vec<&str> = cleaned.split('\n').collect();
         if segs.len() == 1 {
-            for c in segs[0].chars() {
-                self.lines[self.cursor_row].insert(self.cursor_col, c);
-                self.cursor_col += 1;
-            }
+            let at = self.cursor_col;
+            let line = &mut self.lines[self.cursor_row];
+            let before = line.len();
+            line.splice(at..at, segs[0].chars());
+            self.cursor_col += line.len() - before;
             return;
         }
         let row = self.cursor_row;
@@ -228,20 +225,6 @@ impl TextBuffer {
 // Display geometry — soft-wrap, cursor mapping, scroll (Task 1.2)
 // ===========================================================================
 
-/// Display width of one char, matching `text.rs` (`unwrap_or(0)` for controls),
-/// with tabs expanded to a fixed [`TAB_WIDTH`].
-fn cell_width(ch: char) -> usize {
-    match ch {
-        '\t' => TAB_WIDTH,
-        _ => UnicodeWidthChar::width(ch).unwrap_or(0),
-    }
-}
-
-/// Total display width of a char slice.
-pub(super) fn display_width(chars: &[char]) -> usize {
-    chars.iter().map(|&c| cell_width(c)).sum()
-}
-
 /// One visual row of a logical line, as a half-open char range `chars[start..end]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Segment {
@@ -255,28 +238,26 @@ pub(super) struct Segment {
 /// Breaks *before* a glyph that would overflow, so a wide glyph never straddles
 /// the right edge. Guarantees forward progress (every segment advances the char
 /// index by >= 1), so degenerate widths (`w == 0`, or `w == 1` facing a 2-wide
-/// glyph) terminate.
+/// glyph) terminate. A glyph of several characters is never split.
 pub(super) fn wrap_line(line: &[char], w: usize) -> Vec<Segment> {
     let w = w.max(1);
     let mut segs = Vec::new();
     let mut seg_start = 0;
     let mut seg_width = 0;
     let mut i = 0;
-    while i < line.len() {
-        let cw = cell_width(line[i]);
-        // Overflow only forces a break when the segment already holds a char,
-        // otherwise an over-wide glyph could never be placed (infinite loop).
-        if seg_width + cw > w && i > seg_start {
+    for glyph in clusters(line) {
+        // Overflow only forces a break when the segment already holds a glyph;
+        // an over-wide one gets a segment of its own.
+        if seg_width + glyph.width > w && i > seg_start {
             segs.push(Segment {
                 start: seg_start,
                 end: i,
             });
             seg_start = i;
             seg_width = 0;
-            continue; // re-test line[i] against the fresh segment
         }
-        seg_width += cw;
-        i += 1;
+        seg_width += glyph.width;
+        i += glyph.chars;
     }
     segs.push(Segment {
         start: seg_start,
@@ -335,17 +316,24 @@ fn cursor_to_visual(m: &WrapMap, lines: &[Vec<char>], row: usize, col: usize) ->
 /// the caret placed by exactly the same rule as the editor: at a wrap boundary
 /// the caret belongs at the START of the next segment (where the next glyph will
 /// land), except at true end-of-line, which has no next segment and sits at the
-/// right edge of the last one.
+/// right edge of the last one. A caret between the characters of one glyph has
+/// no column of its own and is shown on the glyph.
 pub(super) fn caret_in_line(line: &[char], segs: &[Segment], col: usize) -> (usize, usize) {
-    for (k, seg) in segs.iter().enumerate() {
-        let is_last = k + 1 == segs.len();
-        if col < seg.end || (is_last && col == seg.end) {
-            return (k, display_width(&line[seg.start..col]));
-        }
-    }
-    let last = segs.len() - 1;
-    let seg = segs[last];
-    (last, display_width(&line[seg.start..col.min(line.len())]))
+    let k = segs
+        .iter()
+        .position(|seg| col < seg.end)
+        .unwrap_or(segs.len() - 1);
+    let seg = segs[k];
+    let mut at = seg.start;
+    let before = clusters(&line[seg.start..seg.end])
+        .iter()
+        .take_while(|glyph| {
+            at += glyph.chars;
+            at <= col
+        })
+        .map(|glyph| glyph.width)
+        .sum();
+    (k, before)
 }
 
 /// Map a visual `(vrow, target_vcol)` back to the nearest logical `(row, col)`,
@@ -364,21 +352,22 @@ fn visual_to_cursor(
     let line = &lines[row];
     let mut col = seg.start;
     let mut wsum = 0;
-    while col < seg.end {
-        let cw = cell_width(line[col]);
-        if wsum + cw > target_vcol {
+    let mut last_glyph = 0;
+    for glyph in clusters(&line[seg.start..seg.end]) {
+        if wsum + glyph.width > target_vcol {
             break;
         }
-        wsum += cw;
-        col += 1;
+        wsum += glyph.width;
+        col += glyph.chars;
+        last_glyph = glyph.chars;
     }
     // On a soft-wrap (non-last) segment, `col == seg.end` is the wrap boundary,
     // which `cursor_to_visual` renders at the START of the *next* visual row. If
     // we returned it here, a single Up/Down would visually skip a row. Snap back
     // to the segment's last glyph so the caret stays on the row we navigated to.
     let is_last = k + 1 == m.segs[row].len();
-    if !is_last && col == seg.end && col > seg.start {
-        col -= 1;
+    if !is_last && col == seg.end {
+        col -= last_glyph;
     }
     (row, col)
 }
@@ -399,17 +388,8 @@ fn scroll_follow(prev_scroll: usize, caret_vrow: usize, h: usize, total: usize) 
 
 /// Expand tabs to spaces for rendering (the buffer keeps the literal `\t`).
 fn expand_tabs(chars: &[char]) -> String {
-    let mut s = String::with_capacity(chars.len());
-    for &c in chars {
-        if c == '\t' {
-            for _ in 0..TAB_WIDTH {
-                s.push(' ');
-            }
-        } else {
-            s.push(c);
-        }
-    }
-    s
+    let text: String = chars.iter().collect();
+    text.replace('\t', cells::shown("\t"))
 }
 
 // ===========================================================================
@@ -509,14 +489,14 @@ impl EditorScreen {
         }
     }
 
-    /// Number of characters currently composed (newlines included), for the live
-    /// length counter.
+    /// Length of what is composed (newlines included), for the live counter,
+    /// measured as the limit is ([`cs_api::text_len`]): an emoji counts twice.
     #[must_use]
     fn content_char_count(&self) -> usize {
         // Sum per line + one newline between lines, avoiding a full String alloc
         // every frame.
         let lines = self.buffer.lines();
-        let chars: usize = lines.iter().map(Vec::len).sum();
+        let chars: usize = lines.iter().flatten().map(|c| c.len_utf16()).sum();
         chars + lines.len().saturating_sub(1)
     }
 
@@ -528,7 +508,7 @@ impl EditorScreen {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorIntent {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = super::input::is_chord(&key);
         if ctrl && key.code == KeyCode::Char('d') {
             if self.buffer.is_blank() {
                 self.error = Some("nothing to save yet · type something · esc cancels".into());
@@ -697,7 +677,7 @@ impl EditorScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyEventKind, KeyEventState};
+    use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent {
@@ -723,6 +703,11 @@ mod tests {
         let body = EditorScreen::new(EditorPurpose::ReEditBody, "a\nbc");
         assert_eq!(body.content_char_count(), 4);
         assert_eq!(body.max_content_chars(), 32_768);
+    }
+
+    /// Columns a char slice takes.
+    fn display_width(chars: &[char]) -> usize {
+        clusters(chars).iter().map(|c| c.width).sum()
     }
 
     /// Build a buffer and place the cursor at `(row, col)` (which `new` can't,
@@ -1431,5 +1416,167 @@ mod tests {
             EditorIntent::None
         );
         assert!(s.error.is_some());
+    }
+
+    /// Draw the editor and return its first row and where its caret is.
+    fn drawn(s: &EditorScreen, w: u16, h: u16) -> (String, Position) {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut t = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        t.draw(|f| s.render(f, f.area(), &Theme::cyber()))
+            .expect("draw");
+        let row = (0..w)
+            .map(|x| t.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        (row, t.get_cursor_position().expect("caret"))
+    }
+
+    #[test]
+    fn the_caret_sits_where_the_glyph_ends() {
+        for (text, cells) in [
+            ("❤\u{fe0f}", 2),
+            ("👨\u{200d}👩\u{200d}👧", 2),
+            ("e\u{301}", 1),
+            ("🇳🇱", 2),
+            ("漢\t", 6),
+        ] {
+            let s = EditorScreen::new(EditorPurpose::ReEditBody, text);
+            assert_eq!(drawn(&s, 30, 6).1.x, 1 + cells, "{text:?}");
+        }
+        let s = EditorScreen::new(EditorPurpose::ReEditBody, "😀");
+        assert_eq!(s.content_char_count(), cs_api::text_len("😀"));
+    }
+
+    #[test]
+    fn altgr_types_its_character() {
+        let mut s = EditorScreen::new(EditorPurpose::ReEditBody, "");
+        s.handle_key(key(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        s.handle_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(s.content(), "@");
+    }
+
+    /// Down visits every row once and in order, from the first to the last.
+    #[test]
+    fn down_steps_one_row_at_a_time() {
+        for text in [
+            "漢字漢字漢字漢字漢字",
+            "abcdefghijklmnop",
+            "a\tb\tc\td",
+            "❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}\n\n👨\u{200d}👩",
+            "abc\n漢漢漢漢漢\nxyz",
+        ] {
+            for w in 3..14 {
+                let plain = |code| key(code, KeyModifiers::empty());
+                let mut s = EditorScreen::new(EditorPurpose::ReEditBody, text);
+                drawn(&s, w, 40);
+                for _ in 0..60 {
+                    s.handle_key(plain(KeyCode::Up));
+                }
+                let mut row = drawn(&s, w, 40).1.y;
+                assert_eq!(row, 1, "{text:?} in {w}: stuck on the way up");
+                loop {
+                    s.handle_key(plain(KeyCode::Down));
+                    let y = drawn(&s, w, 40).1.y;
+                    if y == row {
+                        break;
+                    }
+                    assert_eq!(y, row + 1, "{text:?} in {w}: skipped a row");
+                    row = y;
+                }
+                s.handle_key(plain(KeyCode::End));
+                assert_eq!(drawn(&s, w, 40).1.y, row, "{text:?} in {w}: stopped early");
+            }
+        }
+    }
+
+    /// Every edit against a plain character vector, whatever the text.
+    #[test]
+    fn random_edits_match_a_plain_character_vector() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let alphabet = [
+            'a', 'b', ' ', '\t', 'é', '\u{301}', '漢', '😀', '\u{200d}', '\u{fe0f}', '|',
+        ];
+        for case in 0..150 {
+            let (w, h) = (3 + next(14) as u16, 3 + next(6) as u16);
+            let mut s = EditorScreen::new(EditorPurpose::ReEditBody, "");
+            let mut model: Vec<char> = Vec::new();
+            let mut at = 0;
+            for step in 0..100 {
+                let mut press = |code| {
+                    s.handle_key(key(code, KeyModifiers::empty()));
+                };
+                match next(12) {
+                    0..=4 => {
+                        let c = alphabet[next(alphabet.len())];
+                        press(KeyCode::Char(c));
+                        model.insert(at, c);
+                        at += 1;
+                    }
+                    5 => {
+                        press(KeyCode::Enter);
+                        model.insert(at, '\n');
+                        at += 1;
+                    }
+                    6 => {
+                        press(KeyCode::Backspace);
+                        if at > 0 {
+                            at -= 1;
+                            model.remove(at);
+                        }
+                    }
+                    7 => {
+                        press(KeyCode::Delete);
+                        if at < model.len() {
+                            model.remove(at);
+                        }
+                    }
+                    8 => {
+                        press(KeyCode::Left);
+                        at = at.saturating_sub(1);
+                    }
+                    9 => {
+                        press(KeyCode::Right);
+                        at = (at + 1).min(model.len());
+                    }
+                    10 => {
+                        let text: String = (0..next(9))
+                            .map(|_| alphabet[next(alphabet.len())])
+                            .collect();
+                        s.paste(&text.replace('b', "\r\n"));
+                        let pasted: Vec<char> = text.replace('b', "\n").chars().collect();
+                        let count = pasted.len();
+                        model.splice(at..at, pasted);
+                        at += count;
+                    }
+                    _ => {
+                        let keys = [
+                            KeyCode::Up,
+                            KeyCode::Down,
+                            KeyCode::PageUp,
+                            KeyCode::PageDown,
+                        ];
+                        press(keys[next(4)]);
+                        // Where that went is the caret's business; read it back.
+                        let (row, col) = s.buffer.cursor();
+                        at = col
+                            + s.buffer.lines()[..row]
+                                .iter()
+                                .map(|l| l.len() + 1)
+                                .sum::<usize>();
+                    }
+                }
+                let want: String = model.iter().collect();
+                assert_eq!(s.content(), want, "case {case} step {step}");
+                drawn(&s, w, h);
+            }
+        }
     }
 }

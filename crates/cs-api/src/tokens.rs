@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::types::null_as_default;
+
 /// Tokens returned by `POST /v1/auth/login` and `/refresh`.
 ///
 /// - `id_token` — Bearer token for REST requests; short-lived.
@@ -8,12 +10,18 @@ use serde::{Deserialize, Serialize};
 /// - `rtdb_url` — RTDB endpoint for direct reads with `id_token` auth.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Tokens {
-    #[serde(rename = "idToken", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "idToken",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub id_token: String,
 
     #[serde(
         rename = "refreshToken",
         default,
+        deserialize_with = "null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub refresh_token: String,
@@ -21,11 +29,17 @@ pub struct Tokens {
     #[serde(
         rename = "rtdbToken",
         default,
+        deserialize_with = "null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub rtdb_token: String,
 
-    #[serde(rename = "rtdbUrl", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "rtdbUrl",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub rtdb_url: String,
 }
 
@@ -39,6 +53,17 @@ impl Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_null_optional_token_does_not_fail_the_sign_in() {
+        // § Login: `rtdbToken` is optional, and only the idToken is needed.
+        let t: Tokens = serde_json::from_str(
+            r#"{"idToken":"id","refreshToken":"r","rtdbToken":null,"rtdbUrl":null}"#,
+        )
+        .unwrap();
+        assert!(t.is_authenticated());
+        assert_eq!(t.rtdb_token, "");
+    }
 
     #[test]
     fn deserializes_login_response_shape() {

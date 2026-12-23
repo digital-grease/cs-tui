@@ -33,20 +33,20 @@ impl FollowsDirection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Follow {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", deserialize_with = "crate::types::null_as_default")]
     pub follow_id: String,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub follower_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub followed_id: String,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub follower_username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub followed_username: String,
 
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 }
 

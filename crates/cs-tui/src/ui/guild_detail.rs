@@ -100,7 +100,8 @@ pub struct GuildScreen {
     pub members_cursor: Option<String>,
     pub members_selected: usize,
     pub members_loaded: bool,
-    pub loading: bool,
+    threads_loading: bool,
+    members_loading: bool,
     /// True while a join/promote/leave request is in flight (prevents
     /// double-submit).
     pub action_pending: bool,
@@ -135,7 +136,8 @@ impl GuildScreen {
             members_cursor: None,
             members_selected: 0,
             members_loaded: false,
-            loading: true,
+            threads_loading: true,
+            members_loading: false,
             action_pending: false,
             confirming: None,
             notice: None,
@@ -175,12 +177,34 @@ impl GuildScreen {
             GuildTab::Threads => self.threads_loaded,
             GuildTab::Members => self.members_loaded,
         };
-        if loaded {
+        if loaded || self.loading() {
             GuildIntent::None
         } else {
-            self.loading = true;
+            *self.loading_mut() = true;
             GuildIntent::SelectTab(tab)
         }
+    }
+
+    /// Whether the open tab is waiting for a page. Each tab has its own flag:
+    /// with one between them, a page arriving for one tab let the other ask
+    /// for its next page twice.
+    fn loading(&self) -> bool {
+        match self.tab {
+            GuildTab::Threads => self.threads_loading,
+            GuildTab::Members => self.members_loading,
+        }
+    }
+
+    fn loading_mut(&mut self) -> &mut bool {
+        match self.tab {
+            GuildTab::Threads => &mut self.threads_loading,
+            GuildTab::Members => &mut self.members_loading,
+        }
+    }
+
+    /// The threads are being read again from the top.
+    pub fn show_threads_loading(&mut self) {
+        self.threads_loading = true;
     }
 
     /// The viewer's role here, which since v0.8.6 may be
@@ -438,7 +462,7 @@ impl GuildScreen {
             }
             _ => {}
         }
-        if self.loading {
+        if self.loading() {
             return GuildIntent::None;
         }
         // Pre-compute len/has_more so the &mut from `cur_sel_mut` doesn't clash
@@ -447,7 +471,7 @@ impl GuildScreen {
         let has_more = self.cur_has_more();
         match super::list_nav::navigate(key.code, self.cur_sel_mut(), len, has_more) {
             super::list_nav::ListNav::LoadMore => {
-                self.loading = true;
+                *self.loading_mut() = true;
                 return GuildIntent::LoadMore;
             }
             super::list_nav::ListNav::Moved => return GuildIntent::None,
@@ -455,7 +479,7 @@ impl GuildScreen {
         }
         match key.code {
             KeyCode::Char('r') => {
-                self.loading = true;
+                *self.loading_mut() = true;
                 self.error = None;
                 self.notice = None;
                 self.action_error = None;
@@ -484,7 +508,7 @@ impl GuildScreen {
         &mut self,
         result: Result<(Vec<GuildThread>, Option<String>), String>,
     ) {
-        self.loading = false;
+        self.threads_loading = false;
         self.threads_loaded = true;
         match result {
             Ok((items, cursor)) => {
@@ -503,7 +527,7 @@ impl GuildScreen {
         &mut self,
         result: Result<(Vec<GuildThread>, Option<String>), String>,
     ) {
-        self.loading = false;
+        self.threads_loading = false;
         match result {
             Ok((mut items, cursor)) => {
                 self.threads.append(&mut items);
@@ -518,7 +542,7 @@ impl GuildScreen {
         &mut self,
         result: Result<(Vec<GuildMembership>, Option<String>), String>,
     ) {
-        self.loading = false;
+        self.members_loading = false;
         self.members_loaded = true;
         match result {
             Ok((items, cursor)) => {
@@ -537,7 +561,7 @@ impl GuildScreen {
         &mut self,
         result: Result<(Vec<GuildMembership>, Option<String>), String>,
     ) {
-        self.loading = false;
+        self.members_loading = false;
         match result {
             Ok((mut items, cursor)) => {
                 self.members.append(&mut items);
@@ -771,7 +795,7 @@ impl GuildScreen {
         frame.render_widget(self.header_line(theme), layout[0]);
         frame.render_widget(self.tab_line(theme), layout[1]);
 
-        if self.loading && self.cur_len() == 0 {
+        if self.loading() && self.cur_len() == 0 {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled("loading…", theme.accent_style()))),
                 layout[2],
@@ -1030,7 +1054,7 @@ mod tests {
     fn starts_on_threads_tab_loading() {
         let s = GuildScreen::new("owls".into());
         assert_eq!(s.tab, GuildTab::Threads);
-        assert!(s.loading);
+        assert!(s.loading());
     }
 
     #[test]
@@ -1046,7 +1070,7 @@ mod tests {
         let intent = s.handle_key(key(KeyCode::Char('l')));
         assert_eq!(intent, GuildIntent::SelectTab(GuildTab::Members));
         assert_eq!(s.tab, GuildTab::Members);
-        assert!(s.loading);
+        assert!(s.loading());
     }
 
     #[test]
@@ -1078,7 +1102,7 @@ mod tests {
         // One thread, selection at the bottom, cursor present → j paginates.
         let intent = s.handle_key(key(KeyCode::Char('j')));
         assert_eq!(intent, GuildIntent::LoadMore);
-        assert!(s.loading);
+        assert!(s.loading());
     }
 
     #[test]

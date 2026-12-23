@@ -3,8 +3,9 @@
 //! Truncating by `char` count misplaces the cut for wide glyphs (CJK, many
 //! emoji) — two-column characters make a "max chars" string render up to twice
 //! as wide as intended, misaligning columns. These helpers budget by *display
-//! width* instead.
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+//! width* instead. A glyph is measured whole (see [`super::cells`]): `❤️` is one column wide by
+//! its characters and two on screen.
+use super::cells;
 
 /// Truncate `s` to at most `max` display columns, appending `…` when it's cut.
 ///
@@ -12,7 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// ellipsis, and returning one would overflow the caller's budget.
 #[must_use]
 pub fn truncate_to_width(s: &str, max: usize) -> String {
-    if s.width() <= max {
+    if cells::width(s) <= max {
         return s.to_string();
     }
     if max == 0 {
@@ -21,12 +22,12 @@ pub fn truncate_to_width(s: &str, max: usize) -> String {
     let budget = max - 1; // leave a column for the ellipsis
     let mut out = String::new();
     let mut width = 0;
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for glyph in cells::graphemes(s) {
+        let cw = cells::cluster_width(glyph);
         if width + cw > budget {
             break;
         }
-        out.push(ch);
+        out.push_str(glyph);
         width += cw;
     }
     out.push('…');
@@ -80,11 +81,19 @@ mod tests {
         // (4 cols) plus the ellipsis — never overflowing the column budget.
         let out = truncate_to_width("日本語テスト", 5);
         assert!(
-            out.width() <= 5,
+            cells::width(&out) <= 5,
             "must not exceed the column budget: {out:?}"
         );
         assert!(out.ends_with('…'));
         assert_eq!(out.chars().filter(|c| *c != '…').count(), 2);
+    }
+
+    #[test]
+    fn an_emoji_with_a_presentation_selector_counts_as_drawn() {
+        let hearts = "\u{2764}\u{fe0f}".repeat(10);
+        let out = truncate_to_width(&hearts, 9);
+        assert_eq!(cells::width(&out), 9);
+        assert_eq!(out, format!("{}…", "\u{2764}\u{fe0f}".repeat(4)));
     }
 
     #[test]

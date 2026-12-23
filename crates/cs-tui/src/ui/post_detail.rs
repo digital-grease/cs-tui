@@ -7,7 +7,7 @@ use cs_api::{Attendance, Attendee, Entry, EntryEdit, Patch, Reply, EVENTS_TOPIC}
 use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::Protocol;
@@ -657,15 +657,20 @@ impl PostDetailScreen {
         self.image_bytes.borrow_mut().insert(url, bytes);
     }
 
-    /// Whether `url`'s bytes are already cached (so no fetch is needed).
-    pub fn has_image_bytes(&self, url: &str) -> bool {
-        self.image_bytes.borrow().contains_key(url)
-    }
-
-    /// Record that `url` has been requested from the network; returns `true` only
-    /// the first time, so the caller spawns exactly one fetch per URL.
-    pub fn mark_requested(&self, url: String) -> bool {
-        self.requested.borrow_mut().insert(url)
+    /// Up to `limit` pictures not fetched yet, each handed out once.
+    pub fn image_urls_to_fetch(&self, limit: usize) -> Vec<String> {
+        let mut requested = self.requested.borrow_mut();
+        let bytes = self.image_bytes.borrow();
+        let mut urls = Vec::new();
+        for url in self.all_image_urls() {
+            if urls.len() == limit {
+                break;
+            }
+            if !bytes.contains_key(&url) && requested.insert(url.clone()) {
+                urls.push(url);
+            }
+        }
+        urls
     }
 
     /// The post's own inline image: its first markdown/attachment image, or — for
@@ -1141,62 +1146,33 @@ impl PostDetailScreen {
         // The whole body is the text area; images overlay the blank gaps within it.
         let text_area = body_area;
 
-        // Bound the scroll to the wrapped content height so the body can't be
-        // scrolled off into empty space. Count wrapped rows per logical line
-        // (ceil(line width / columns)); close enough to ratatui's word wrap to
-        // keep `j`/`G` from running past the end.
-        let cols = u32::from(text_area.width).max(1);
-        // Single pass: total wrapped rows (for max_scroll), each reply's start
-        // offset (so `J`/`K` can scroll it into view), and each image gap's start
-        // offset (so it can be overlaid at the right screen row).
-        let reply_starts = self.reply_starts.borrow();
+        // Wrapped here rather than by the paragraph, so the scroll bound, each
+        // reply's start (what `J`/`K` scroll to) and each image gap's start are
+        // the rows actually drawn. They used to be estimated from the line
+        // widths, and every wrapped paragraph put the estimate further out: on a
+        // long post the selected reply was off screen, and its end could not be
+        // reached at all.
+        let text = super::cells::Wrapped::new(&lines, text_area.width);
         let slots = self.image_slots.borrow();
-        let mut anchors: Vec<u16> = Vec::with_capacity(reply_starts.len());
-        let mut slot_offsets: Vec<u32> = Vec::with_capacity(slots.len());
-        let mut acc: u32 = 0;
-        let mut si = 0;
-        let mut sj = 0;
-        let row_count = |w: u32| if w <= cols { 1 } else { w.div_ceil(cols) + 1 };
-        for (idx, l) in lines.iter().enumerate() {
-            while si < reply_starts.len() && reply_starts[si] == idx {
-                anchors.push(acc.min(u32::from(u16::MAX)) as u16);
-                si += 1;
-            }
-            while sj < slots.len() && slots[sj].start_line == idx {
-                slot_offsets.push(acc);
-                sj += 1;
-            }
-            acc += row_count(l.width() as u32);
-        }
-        while si < reply_starts.len() {
-            anchors.push(acc.min(u32::from(u16::MAX)) as u16);
-            si += 1;
-        }
-        while sj < slots.len() {
-            slot_offsets.push(acc);
-            sj += 1;
-        }
-        drop(reply_starts);
+        let anchors = self
+            .reply_starts
+            .borrow()
+            .iter()
+            .map(|&line| u16::try_from(text.row_of(line)).unwrap_or(u16::MAX))
+            .collect();
         *self.reply_anchors.borrow_mut() = anchors;
-        let wrapped_rows = acc;
-        let max_scroll = wrapped_rows
-            .saturating_sub(u32::from(text_area.height))
-            .min(u32::from(u16::MAX)) as u16;
+        let max_scroll = u16::try_from(
+            text.rows
+                .len()
+                .saturating_sub(usize::from(text_area.height)),
+        )
+        .unwrap_or(u16::MAX);
         self.max_scroll.set(max_scroll);
         let scroll = self.scroll.min(max_scroll);
 
-        // Find every URL in the body before the paragraph consumes the lines, so
-        // `render` can overlay OSC 8 hyperlinks once the glyphs are on screen.
-        let link_targets = if hyperlinks_on {
-            super::hyperlink::find_link_targets(&lines, text_area.width)
-        } else {
-            Vec::new()
-        };
-
-        let para = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0));
-        frame.render_widget(para, text_area);
+        // OSC 8 hyperlinks go on every URL in view: markdown links, image and
+        // jukebox URLs, raw URLs alike. They need no graphics support.
+        text.render(frame, text_area, usize::from(scroll), hyperlinks_on);
 
         // Overlay each inline image onto its reserved gap. The protocol is encoded
         // once at the full gap size, so the image is always drawn full-size; when
@@ -1209,8 +1185,8 @@ impl PostDetailScreen {
             let target = Size::new(text_area.width, img_rows);
             let mut protocols = self.protocols.borrow_mut();
             let bytes = self.image_bytes.borrow();
-            for (slot, &offset) in slots.iter().zip(slot_offsets.iter()) {
-                let rel = offset as i64 - i64::from(scroll);
+            for slot in slots.iter() {
+                let rel = text.row_of(slot.start_line) as i64 - i64::from(scroll);
                 // Skip if the gap top is above the viewport or at/below its bottom.
                 if rel < 0 || rel >= i64::from(text_area.height) {
                     continue;
@@ -1235,7 +1211,10 @@ impl PostDetailScreen {
                             protocols.insert(slot.url.clone(), (proto, target));
                         }
                         Err(e) => {
+                            // Not tried again on every redraw: the next frame
+                            // shows its address instead of the gap.
                             tracing::debug!(error = %e, url = %slot.url, "image encode failed");
+                            self.note_image_failed(&slot.url);
                             continue;
                         }
                     }
@@ -1252,19 +1231,6 @@ impl PostDetailScreen {
             }
         }
         drop(slots);
-
-        // Overlay an OSC 8 hyperlink onto every URL the paragraph painted that's
-        // in view — markdown links, image/jukebox URLs, raw URLs alike. The link
-        // covers the visible glyphs with the full URL as the target, so it works
-        // even when a long URL wraps. Independent of graphics — any terminal.
-        if hyperlinks_on {
-            super::hyperlink::apply_link_targets(
-                frame.buffer_mut(),
-                text_area,
-                scroll,
-                &link_targets,
-            );
-        }
 
         // The reason field itself, windowed so a long reason keeps its caret in
         // view rather than running off the row.
@@ -1359,8 +1325,7 @@ impl PostDetailScreen {
     /// suppressed (the image is drawn as graphics) and a blank-row gap of
     /// `img_rows` is reserved at each image's position for `render` to overlay;
     /// otherwise image URLs are surfaced as text and no gaps are reserved. Any
-    /// URL in the result is made clickable by `render` via
-    /// [`super::hyperlink::find_link_targets`].
+    /// URL in the result is made clickable by `render`.
     fn compose_body(&self, theme: &Theme, inline_images: bool, img_rows: u16) -> Vec<Line<'_>> {
         let mut lines = Vec::new();
         let mut slots: Vec<ImageSlot> = Vec::new();
@@ -1848,20 +1813,28 @@ mod tests {
     }
 
     #[test]
-    fn image_bytes_cache_and_request_dedup() {
-        let s = PostDetailScreen::new(entry("p1"));
-        assert!(!s.has_image_bytes("https://x/a.png"));
-        s.cache_image_bytes("https://x/a.png".into(), vec![1, 2, 3]);
-        assert!(s.has_image_bytes("https://x/a.png"));
-        assert!(!s.has_image_bytes("https://x/other.png"));
+    fn each_picture_is_handed_out_once_and_only_up_to_the_limit() {
+        let mut e = entry("p1");
+        e.attachments = vec![image_attachment("https://x/post.png")];
+        let mut s = PostDetailScreen::new(e);
+        let replies = (0..3)
+            .map(|i| {
+                let mut r = reply(&format!("r{i}"), "p1");
+                r.attachments = vec![image_attachment(&format!("https://x/{i}.png"))];
+                r
+            })
+            .collect();
+        s.apply_replies_initial(Ok((replies, None)));
+        s.cache_image_bytes("https://x/0.png".into(), vec![1, 2, 3]);
 
-        // mark_requested returns true only the first time, so exactly one fetch
-        // is spawned per URL.
-        assert!(s.mark_requested("https://x/a.png".into()), "first request");
-        assert!(
-            !s.mark_requested("https://x/a.png".into()),
-            "second request is a no-op"
+        assert!(s.image_urls_to_fetch(0).is_empty());
+        assert_eq!(
+            s.image_urls_to_fetch(2),
+            ["https://x/post.png", "https://x/1.png"],
+            "the one already held is not asked for"
         );
+        assert_eq!(s.image_urls_to_fetch(2), ["https://x/2.png"]);
+        assert!(s.image_urls_to_fetch(2).is_empty());
     }
 
     /// A tiny valid PNG so `render`'s lazy decode succeeds.

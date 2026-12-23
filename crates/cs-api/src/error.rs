@@ -142,6 +142,11 @@ pub enum ApiError {
     #[error("unauthorized — token missing, invalid, or expired")]
     Unauthorized,
 
+    /// The sign-in this request belonged to ended before it went out, so it
+    /// was dropped rather than sent as whoever is signed in now.
+    #[error("signed out before the request was sent")]
+    SignedOut,
+
     #[error("not yet implemented")]
     NotImplemented,
 
@@ -249,6 +254,7 @@ impl ApiError {
                 format!("rate limited — retry after {retry_after_secs}s")
             }
             Self::Unauthorized => "session expired — please sign in again".to_string(),
+            Self::SignedOut => "you signed out before this was sent".to_string(),
             Self::NotImplemented => "not available yet".to_string(),
             Self::Transport(_) => "can't reach the server — check your connection".to_string(),
             Self::Decode(_) => "the server sent something unexpected".to_string(),

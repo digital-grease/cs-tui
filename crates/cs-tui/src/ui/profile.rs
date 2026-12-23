@@ -5,6 +5,8 @@
 //! Guilds): the one guild whose name and icon are their profile badge, held as
 //! founder or member, then up to five apprenticeships. That endpoint returns at
 //! most six rows and never paginates, so the tab has no load-more.
+use std::cell::Cell;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use cs_api::{Entry, Follow, Reply, User, UserGuild};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -188,6 +190,10 @@ pub struct ProfileScreen {
     /// affordance compares ids once the profile loads rather than trusting
     /// `is_self` alone. See [`ProfileScreen::is_viewing_self`].
     pub viewer_user_id: Option<String>,
+    /// How far the Info tab is scrolled, and how far it can be (from the last
+    /// time it was drawn). A bio can be longer than the pane.
+    info_scroll: usize,
+    info_max_scroll: Cell<usize>,
 }
 
 impl ProfileScreen {
@@ -255,6 +261,8 @@ impl ProfileScreen {
             follow_action_pending: false,
             poke_pending: false,
             viewer_user_id: None,
+            info_scroll: 0,
+            info_max_scroll: Cell::new(0),
         }
     }
 
@@ -442,7 +450,20 @@ impl ProfileScreen {
         }
 
         match self.tab {
-            ProfileTab::Info => ProfileIntent::None,
+            ProfileTab::Info => {
+                let max = self.info_max_scroll.get();
+                let at = self.info_scroll.min(max);
+                self.info_scroll = match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => (at + 1).min(max),
+                    KeyCode::Char('k') | KeyCode::Up => at.saturating_sub(1),
+                    KeyCode::PageDown => (at + 10).min(max),
+                    KeyCode::PageUp => at.saturating_sub(10),
+                    KeyCode::Char('g') | KeyCode::Home => 0,
+                    KeyCode::Char('G') | KeyCode::End => max,
+                    _ => at,
+                };
+                ProfileIntent::None
+            }
             ProfileTab::Posts => self.handle_list_key(key, ListTarget::Posts),
             ProfileTab::Replies => self.handle_list_key(key, ListTarget::Replies),
             ProfileTab::Followers => self.handle_list_key(key, ListTarget::Followers),
@@ -746,13 +767,14 @@ impl ProfileScreen {
                 theme.accent_style(),
             )));
         }
-        super::hyperlink::render_linked_paragraph(
+        let max = super::hyperlink::render_linked_paragraph(
             frame,
             area,
-            lines,
-            0,
+            &lines,
+            self.info_scroll,
             crate::config::get().hyperlinks,
         );
+        self.info_max_scroll.set(max);
     }
 
     fn render_posts(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
@@ -898,6 +920,8 @@ impl ProfileScreen {
             // Someone else's Posts tab reads like any other list tab: `E` and
             // `P` are yours-only, so neither is advertised here.
             parts.push("enter open · scroll for more · r refresh".into());
+        } else if self.info_max_scroll.get() > 0 {
+            parts.push("↑↓ scroll".into());
         }
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(

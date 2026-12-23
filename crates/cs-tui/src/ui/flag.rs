@@ -76,6 +76,13 @@ impl<T> FlagPrompt<T> {
         cs_api::text_len(&self.reason)
     }
 
+    /// Characters typed, which is what the caret counts. Not [`Self::len`]: an
+    /// emoji is two of its units, and a caret one past the last character
+    /// crashed the client on the next Delete or Backspace.
+    fn chars(&self) -> usize {
+        self.reason.chars().count()
+    }
+
     /// Whether nothing has been typed yet. Submitting in this state is valid.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -112,19 +119,19 @@ impl<T> FlagPrompt<T> {
                 self.reason.remove(at);
                 self.cursor -= 1;
             }
-            KeyCode::Delete if self.cursor < self.len() => {
+            KeyCode::Delete if self.cursor < self.chars() => {
                 let at = super::input::byte_index(&self.reason, self.cursor);
                 self.reason.remove(at);
             }
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.len()),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars()),
             KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.len(),
+            KeyCode::End => self.cursor = self.chars(),
             // A modified letter is a shortcut, never text (Ctrl+C already quit
-            // before we got here).
+            // before we got here). Ctrl and Alt together are AltGr, which types.
             KeyCode::Char(c)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    == key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 self.insert(c);
             }
@@ -315,5 +322,22 @@ mod tests {
         shifted.modifiers = KeyModifiers::SHIFT;
         p.handle_key(shifted);
         assert_eq!(p.reason, "R", "a shifted letter is still text");
+    }
+
+    #[test]
+    fn the_caret_stays_on_the_text_after_an_emoji() {
+        for keys in [
+            &[KeyCode::End, KeyCode::Backspace][..],
+            &[KeyCode::Right, KeyCode::Right, KeyCode::Backspace],
+            &[KeyCode::Delete, KeyCode::Backspace],
+        ] {
+            let mut p = FlagPrompt::new("post");
+            typed(&mut p, "\u{1f600}");
+            assert_eq!(p.len(), 2, "the counter measures as the request does");
+            for code in keys {
+                p.handle_key(key(*code));
+            }
+            assert!(p.is_empty(), "{keys:?}");
+        }
     }
 }

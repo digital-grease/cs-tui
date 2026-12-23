@@ -492,7 +492,13 @@ impl ThemeKind {
 
     /// Parse a name (case-insensitive); unknown names fall back to `Cyber`.
     pub fn from_name(name: &str) -> Self {
-        match name.to_lowercase().as_str() {
+        Self::parse(name).unwrap_or(Self::Cyber)
+    }
+
+    /// Parse a name (case-insensitive). `None` for anything unknown.
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name.trim().to_lowercase().as_str() {
+            "cyber" => Self::Cyber,
             "c64" => Self::C64,
             "vt320" => Self::Vt320,
             "dark" => Self::Dark,
@@ -500,8 +506,8 @@ impl ThemeKind {
             "paper" => Self::Paper,
             "gruvbox" => Self::Gruvbox,
             "custom" => Self::Custom,
-            _ => Self::Cyber,
-        }
+            _ => return None,
+        })
     }
 
     /// Resolve to the concrete palette. `Custom` has no built-in colors, so it

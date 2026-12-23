@@ -1,4 +1,6 @@
 //! Journal screen — private notes browser with inline view.
+use std::cell::Cell;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use cs_api::{Note, NoteRevision};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -65,8 +67,18 @@ pub struct JournalScreen {
     pub loading_revisions: bool,
     /// Where the next page of revisions starts; `None` once all are loaded.
     pub revisions_cursor: Option<String>,
-    pub confirming_delete: bool,
+    /// The note `d` was pressed on. By id: the list can be re-read before the
+    /// `y`, which by position would then delete whatever took its place.
+    pub confirming_delete: Option<String>,
+    /// What the text pane was scrolled on, and how far (see
+    /// [`Self::text_scroll`]).
+    scrolled: (String, usize),
+    /// How far it can go, from the last time it was drawn.
+    max_scroll: Cell<usize>,
 }
+
+/// Rows `J` and `K` move the text by.
+const SCROLL_STEP: usize = 5;
 
 impl JournalScreen {
     pub fn new() -> Self {
@@ -82,7 +94,9 @@ impl JournalScreen {
             revision_selected: 0,
             loading_revisions: false,
             revisions_cursor: None,
-            confirming_delete: false,
+            confirming_delete: None,
+            scrolled: (String::new(), 0),
+            max_scroll: Cell::new(0),
         }
     }
 
@@ -92,15 +106,23 @@ impl JournalScreen {
         }
 
         // Two-step delete: arming d, then y to confirm.
-        if self.confirming_delete {
-            self.confirming_delete = false;
+        if let Some(note_id) = self.confirming_delete.take() {
             if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                if let Some(n) = self.notes.get(self.selected) {
-                    return JournalIntent::DeleteSelected {
-                        note_id: n.note_id.clone(),
-                    };
-                }
+                return JournalIntent::DeleteSelected { note_id };
             }
+            return JournalIntent::None;
+        }
+
+        // The list keys pick a note, so its text has a pair of its own.
+        if let KeyCode::Char(c @ ('J' | 'K')) = key.code {
+            let max = self.max_scroll.get();
+            let at = self.text_scroll().min(max);
+            let to = if c == 'J' {
+                (at + SCROLL_STEP).min(max)
+            } else {
+                at.saturating_sub(SCROLL_STEP)
+            };
+            self.scrolled = (self.text_id(), to);
             return JournalIntent::None;
         }
 
@@ -145,12 +167,12 @@ impl JournalScreen {
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete if self.notes.get(self.selected).is_some() => {
-                if crate::config::get().confirm_deletes {
-                    self.confirming_delete = true;
-                } else if let Some(n) = self.notes.get(self.selected) {
-                    return JournalIntent::DeleteSelected {
-                        note_id: n.note_id.clone(),
-                    };
+                if let Some(n) = self.notes.get(self.selected) {
+                    let note_id = n.note_id.clone();
+                    if !crate::config::get().confirm_deletes {
+                        return JournalIntent::DeleteSelected { note_id };
+                    }
+                    self.confirming_delete = Some(note_id);
                 }
             }
             KeyCode::Char('v') => {
@@ -163,6 +185,32 @@ impl JournalScreen {
             _ => {}
         }
         JournalIntent::None
+    }
+
+    /// Which text the pane is showing: a note, or one of its revisions.
+    fn text_id(&self) -> String {
+        match self.mode {
+            DetailMode::Current => self
+                .notes
+                .get(self.selected)
+                .map(|n| n.note_id.clone())
+                .unwrap_or_default(),
+            DetailMode::Revisions => format!(
+                "{}#{}",
+                self.revisions_for.as_deref().unwrap_or_default(),
+                self.revision_selected
+            ),
+        }
+    }
+
+    /// How far the text shown is scrolled. A different one starts at its top,
+    /// however it came to be selected.
+    fn text_scroll(&self) -> usize {
+        if self.scrolled.0 == self.text_id() {
+            self.scrolled.1
+        } else {
+            0
+        }
     }
 
     fn handle_key_revisions(&mut self, key: KeyEvent) -> JournalIntent {
@@ -189,7 +237,10 @@ impl JournalScreen {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.revision_selected = self.revision_selected.saturating_sub(1);
             }
-            KeyCode::Char('v') | KeyCode::Backspace => return JournalIntent::HideRevisions,
+            KeyCode::Char('v') | KeyCode::Backspace => {
+                self.mode = DetailMode::Current;
+                return JournalIntent::HideRevisions;
+            }
             _ => {}
         }
         JournalIntent::None
@@ -231,12 +282,18 @@ impl JournalScreen {
         more: bool,
     ) {
         self.loading_revisions = false;
+        // The reader has moved on to another note since asking.
+        let wanted = if more {
+            self.revisions_for.as_deref()
+        } else {
+            self.notes.get(self.selected).map(|n| n.note_id.as_str())
+        };
+        if wanted != Some(note_id.as_str()) {
+            return;
+        }
         match result {
             Ok((revs, cursor)) => {
                 if more {
-                    if self.revisions_for.as_deref() != Some(note_id.as_str()) {
-                        return;
-                    }
                     self.revisions.extend(revs);
                 } else {
                     self.revisions = revs;
@@ -245,6 +302,7 @@ impl JournalScreen {
                     self.mode = DetailMode::Revisions;
                 }
                 self.revisions_cursor = cursor;
+                self.error = None;
             }
             Err(msg) => self.error = Some(msg),
         }
@@ -319,7 +377,7 @@ impl JournalScreen {
         }
 
         // Status bar
-        let status_text = if self.confirming_delete {
+        let status_text = if self.confirming_delete.is_some() {
             "really delete this note? y=yes, any other key=cancel".to_string()
         } else if self.mode == DetailMode::Revisions {
             format!(
@@ -341,6 +399,11 @@ impl JournalScreen {
                 "{} notes · end · c compose · e edit · d delete · v revisions · r refresh · esc menu",
                 self.notes.len()
             )
+        };
+        let status_text = if self.max_scroll.get() > 0 {
+            format!("J/K scroll text · {status_text}")
+        } else {
+            status_text
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(status_text, theme.muted_style()))),
@@ -371,13 +434,14 @@ impl JournalScreen {
         for md_line in render_markdown(&n.content, theme) {
             lines.push(md_line);
         }
-        super::hyperlink::render_linked_paragraph(
-            frame,
-            area,
-            lines,
-            0,
-            crate::config::get().hyperlinks,
-        );
+        self.max_scroll
+            .set(super::hyperlink::render_linked_paragraph(
+                frame,
+                area,
+                &lines,
+                self.text_scroll(),
+                crate::config::get().hyperlinks,
+            ));
     }
 
     fn render_revisions_detail(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
@@ -443,13 +507,14 @@ impl JournalScreen {
             for md_line in render_markdown(&rev.content, theme) {
                 lines.push(md_line);
             }
-            super::hyperlink::render_linked_paragraph(
-                frame,
-                split[1],
-                lines,
-                0,
-                crate::config::get().hyperlinks,
-            );
+            self.max_scroll
+                .set(super::hyperlink::render_linked_paragraph(
+                    frame,
+                    split[1],
+                    &lines,
+                    self.text_scroll(),
+                    crate::config::get().hyperlinks,
+                ));
         }
     }
 }
@@ -601,7 +666,7 @@ mod tests {
         let mut s = JournalScreen::new();
         s.apply_initial(Ok((vec![note("n1", "x")], None)));
         s.handle_key(key(KeyCode::Char('d')));
-        assert!(s.confirming_delete);
+        assert!(s.confirming_delete.is_some());
         let intent = s.handle_key(key(KeyCode::Char('y')));
         assert_eq!(
             intent,
@@ -618,7 +683,7 @@ mod tests {
         s.handle_key(key(KeyCode::Char('d')));
         let intent = s.handle_key(key(KeyCode::Char('x')));
         assert_eq!(intent, JournalIntent::None);
-        assert!(!s.confirming_delete);
+        assert!(s.confirming_delete.is_none());
     }
 
     #[test]
@@ -698,6 +763,18 @@ mod tests {
         s.apply_revisions("n1".into(), Ok((vec![], None)), false);
         let intent = s.handle_key(key(KeyCode::Char('v')));
         assert_eq!(intent, JournalIntent::HideRevisions);
+        assert_eq!(s.mode, DetailMode::Current, "the note itself is back");
+    }
+
+    #[test]
+    fn a_retried_page_of_revisions_clears_the_error() {
+        let mut s = JournalScreen::new();
+        s.apply_initial(Ok((vec![note("n1", "x")], None)));
+        s.apply_revisions("n1".into(), Ok((vec![], Some("2".into()))), false);
+        s.apply_revisions("n1".into(), Err("timed out".into()), true);
+        assert!(s.error.is_some());
+        s.apply_revisions("n1".into(), Ok((vec![], None)), true);
+        assert_eq!(s.error, None);
     }
 
     #[test]

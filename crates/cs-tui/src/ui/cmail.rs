@@ -29,7 +29,7 @@ use cs_api::{
 use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, ListItem, Paragraph};
 use ratatui::Frame;
 
 use ratatui_image::picker::Picker;
@@ -41,6 +41,15 @@ use super::composer;
 use super::list::{self, TabState};
 use super::theme::Theme;
 
+/// Turn a message into what § Delete a Message leaves of it.
+fn tombstone(m: &mut CmailMessage) {
+    cs_api::CmailMessagePatch {
+        content: Some("[DELETED]".to_string()),
+        deleted: Some(true),
+    }
+    .apply_to(m);
+}
+
 /// Whether `other` sent `m`: by id when both carry one, else by handle.
 fn sent_by(m: &CmailMessage, other: &cs_api::CmailUser) -> bool {
     if !other.user_id.is_empty() && !m.sender_id.is_empty() {
@@ -51,8 +60,26 @@ fn sent_by(m: &CmailMessage, other: &cs_api::CmailUser) -> bool {
         .eq_ignore_ascii_case(other.username.trim())
 }
 
-/// Most rows a server reply (the notice) may take, label included.
-const MAX_NOTICE_ROWS: u16 = 10;
+/// A line of a server reply shown in the thread (`/help`): the same local
+/// notice cIRC draws. Nobody sent it, so it has no id and no sender, which is
+/// what keeps `d` and the unread divider off it.
+fn local_notice(line: &str, continued: bool, timestamp: i64) -> CmailMessage {
+    CmailMessage {
+        content: line.to_string(),
+        timestamp,
+        sender_id: if continued { NOTICE_CONTINUED } else { "" }.to_string(),
+        ..CmailMessage::default()
+    }
+}
+
+/// The `sender_id` of a notice line that carries on the one above it.
+const NOTICE_CONTINUED: &str = "*";
+
+fn is_local_notice(m: &CmailMessage) -> bool {
+    m.id.is_empty()
+        && m.sender_username.is_empty()
+        && matches!(m.sender_id.as_str(), "" | NOTICE_CONTINUED)
+}
 
 /// Maximum optimistic-outgoing lines shown before collapsing to a "+N more".
 const MAX_OUTGOING_ROWS: usize = 4;
@@ -70,14 +97,8 @@ pub(crate) fn one_line(s: &str) -> String {
 
 /// Collapse a (possibly multi-line) string to a single truncated line for a
 /// compact preview.
-pub(crate) fn one_line_preview(s: &str, max_chars: usize) -> String {
-    let flat = one_line(s);
-    if flat.chars().count() > max_chars {
-        let head: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{head}…")
-    } else {
-        flat
-    }
+pub(crate) fn one_line_preview(s: &str, max: usize) -> String {
+    super::text::truncate_to_width(&one_line(s), max)
 }
 
 /// The display name to show for a C-Mail user: their profile display name when
@@ -301,11 +322,9 @@ pub struct CmailScreen {
     typing: TypingState,
     /// The message `d` armed for deletion, waiting for `y`.
     confirming_delete: Option<String>,
-    /// A reply the server sent instead of posting anything, `/help`'s command
-    /// list (§ Commands: "Returns the command list as `{ data: { reply } }`;
-    /// posts nothing"). Shown above the footer until Esc, the next send, or
-    /// leaving the conversation.
-    notice: Option<String>,
+    /// The conversation being started, if the reader is still waiting for it.
+    /// Opening another, or pressing Esc, stops the wait.
+    pub awaiting_start: Option<u64>,
     /// Raw bytes of images already fetched, keyed by URL. Same model as cIRC:
     /// decoding is lazy, at render time, once the target cell size is known.
     image_bytes: RefCell<HashMap<String, Vec<u8>>>,
@@ -416,7 +435,7 @@ impl CmailScreen {
             revealed: HashSet::new(),
             typing: TypingState::default(),
             confirming_delete: None,
-            notice: None,
+            awaiting_start: None,
             image_bytes: RefCell::new(HashMap::new()),
             image_requested: RefCell::new(HashSet::new()),
             image_failed: RefCell::new(HashSet::new()),
@@ -485,7 +504,6 @@ impl CmailScreen {
     /// don't leak into it).
     fn reset_composer(&mut self) {
         self.confirming_delete = None;
-        self.notice = None;
         self.draft.clear();
         self.composing = false;
         self.outgoing.clear();
@@ -495,6 +513,11 @@ impl CmailScreen {
         // typing flag has nothing to say about the thread being opened.
         self.revealed.clear();
         self.typing = TypingState::default();
+    }
+
+    /// Whether `d` is waiting for its `y`.
+    pub fn is_confirming_delete(&self) -> bool {
+        self.confirming_delete.is_some()
     }
 
     pub fn is_text_input(&self) -> bool {
@@ -621,51 +644,44 @@ impl CmailScreen {
         }
     }
 
-    /// Show a reply the server sent in place of posting (`/help`), for the
-    /// open conversation only.
-    pub fn show_notice(&mut self, conversation_id: &str, text: &str) {
+    /// Append a reply the server sent in place of posting (`/help`) to the open
+    /// conversation, a row per line so a long one scrolls. The next reload,
+    /// after a send, clears it.
+    pub fn append_notice(&mut self, conversation_id: &str, text: &str) {
         if self.open_conversation_id() != Some(conversation_id) {
             return;
         }
-        let text = text.trim();
-        if !text.is_empty() {
-            self.notice = Some(text.to_string());
+        let CmailMode::Conversation { messages, .. } = &mut self.mode else {
+            return;
+        };
+        let was_at_bottom = messages.selected + 1 >= messages.items.len();
+        let now = now_epoch_millis();
+        for (i, line) in text.trim().lines().enumerate() {
+            messages.items.push(local_notice(line, i > 0, now));
+        }
+        messages.loaded = true;
+        if was_at_bottom {
+            messages.selected = messages.items.len().saturating_sub(1);
         }
     }
 
-    /// Rows the notice takes at `width`, label included, capped so the
-    /// conversation keeps most of the pane.
-    fn notice_rows(&self, width: u16) -> u16 {
-        let Some(text) = &self.notice else {
-            return 0;
-        };
-        let width = usize::from(width.max(1));
-        let body: usize = text
-            .lines()
-            .map(|l| {
-                unicode_width::UnicodeWidthStr::width(l)
-                    .max(1)
-                    .div_ceil(width)
-            })
-            .sum();
-        u16::try_from(body + 1)
-            .unwrap_or(u16::MAX)
-            .min(MAX_NOTICE_ROWS)
+    /// Resolve a command the server answered without posting: drop its
+    /// optimistic row and nothing else, since there is nothing to reload.
+    pub fn finish_command(&mut self, conversation_id: &str, content: &str) {
+        if self.open_conversation_id() == Some(conversation_id) {
+            self.clear_outgoing(content);
+        }
     }
 
-    fn render_notice(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
-        let Some(text) = &self.notice else {
-            return;
-        };
-        let mut lines = vec![Line::from(Span::styled(
-            "server reply · esc puts it away",
-            theme.muted_style(),
-        ))];
-        lines.extend(
-            text.lines()
-                .map(|l| Line::from(Span::styled(l.to_string(), theme.base()))),
-        );
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    /// Drop the optimistic row for a send that went through.
+    fn clear_outgoing(&mut self, content: &str) {
+        if let Some(pos) = self
+            .outgoing
+            .iter()
+            .position(|o| !o.failed && o.content == content)
+        {
+            self.outgoing.remove(pos);
+        }
     }
 
     /// Whether `m` is one the reader sent: anything not from the other
@@ -702,11 +718,7 @@ impl CmailScreen {
         let Some(m) = messages.items.iter_mut().find(|m| m.id == message_id) else {
             return false;
         };
-        cs_api::CmailMessagePatch {
-            content: Some("[DELETED]".to_string()),
-            deleted: Some(true),
-        }
-        .apply_to(m);
+        tombstone(m);
         self.revealed.remove(message_id);
         true
     }
@@ -775,10 +787,6 @@ impl CmailScreen {
         // Esc never confirms anything, and a delete armed here must not be
         // waiting in whatever conversation opens next.
         self.confirming_delete = None;
-        // The first Esc puts away a server reply that is on show.
-        if self.notice.take().is_some() {
-            return Some(CmailIntent::None);
-        }
         match &mut self.mode {
             // First Esc closes the `/` filter box; otherwise fall through to the
             // app's back/menu behaviour.
@@ -786,6 +794,7 @@ impl CmailScreen {
                 .clear_conversation_filter()
                 .then_some(CmailIntent::None),
             CmailMode::Starting { .. } => {
+                self.awaiting_start = None;
                 self.mode = CmailMode::Conversations;
                 Some(CmailIntent::CancelInput)
             }
@@ -807,6 +816,7 @@ impl CmailScreen {
     }
 
     fn start_new_conversation(&mut self) -> CmailIntent {
+        self.awaiting_start = None;
         self.conv_filter = None;
         self.mode = CmailMode::Starting {
             username: String::new(),
@@ -828,7 +838,7 @@ impl CmailScreen {
     fn handle_conversations_key(&mut self, key: KeyEvent) -> CmailIntent {
         // Filter box open: printable keys narrow the list, nav moves within it.
         if self.conv_filter.is_some() {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let ctrl = super::input::is_chord(&key);
             match key.code {
                 KeyCode::Enter => return self.open_selected_conversation(),
                 KeyCode::Backspace => {
@@ -915,7 +925,19 @@ impl CmailScreen {
         }
     }
 
-    pub fn apply_started(&mut self, result: Result<CmailConversation, String>) -> Option<String> {
+    /// A conversation was started. Opens it, and answers with its id, if the
+    /// reader is still waiting for this one; otherwise it only joins the list,
+    /// since opening it would take over the thread they went to instead, and
+    /// what they are typing there.
+    pub fn apply_started(
+        &mut self,
+        start: u64,
+        result: Result<CmailConversation, String>,
+    ) -> Option<String> {
+        let waiting = self.awaiting_start == Some(start);
+        if waiting {
+            self.awaiting_start = None;
+        }
         match result {
             Ok(conversation) => {
                 let id = conversation.conversation_id.clone();
@@ -928,7 +950,14 @@ impl CmailScreen {
                     *existing = conversation.clone();
                 } else {
                     self.conversations.items.insert(0, conversation.clone());
-                    self.conversations.selected = 0;
+                    if waiting {
+                        self.conversations.selected = 0;
+                    } else if self.conversations.items.len() > 1 {
+                        self.conversations.selected += 1;
+                    }
+                }
+                if !waiting {
+                    return None;
                 }
                 self.reset_composer();
                 self.mode = CmailMode::Conversation {
@@ -937,6 +966,7 @@ impl CmailScreen {
                 };
                 Some(id)
             }
+            Err(_) if !waiting => None,
             Err(msg) => {
                 self.mode = CmailMode::Starting {
                     username: String::new(),
@@ -969,7 +999,20 @@ impl CmailScreen {
             return;
         }
         if initial {
+            // As in cIRC: a page that left before a delete landed must not
+            // bring the text back (§ Delete a Message).
+            let deleted: HashSet<String> = messages
+                .items
+                .iter()
+                .filter(|m| m.extras.deleted)
+                .map(|m| m.id.clone())
+                .collect();
             messages.apply_initial(result);
+            for m in &mut messages.items {
+                if deleted.contains(&m.id) && !m.extras.deleted {
+                    tombstone(m);
+                }
+            }
             if !messages.items.is_empty() {
                 messages.selected = messages.items.len() - 1;
             }
@@ -1040,7 +1083,13 @@ impl CmailScreen {
             .any(|m| sent_by(m, other) && !messages.items.iter().any(|held| held.id == m.id));
         let was_at_bottom =
             messages.items.is_empty() || messages.selected + 1 >= messages.items.len();
-        let selected_id = messages.items.get(messages.selected).map(|m| m.id.clone());
+        // A notice has no id, so anchoring on one would find the first notice
+        // in the thread rather than the row the reader was on.
+        let selected_id = messages
+            .items
+            .get(messages.selected)
+            .map(|m| m.id.clone())
+            .filter(|id| !id.is_empty());
         for msg in fresh {
             if let Some(existing) = messages.items.iter_mut().find(|m| m.id == msg.id) {
                 *existing = msg;
@@ -1080,13 +1129,7 @@ impl CmailScreen {
         }
         match result {
             Ok(()) => {
-                if let Some(pos) = self
-                    .outgoing
-                    .iter()
-                    .position(|o| !o.failed && o.content == content)
-                {
-                    self.outgoing.remove(pos);
-                }
+                self.clear_outgoing(content);
                 if let CmailMode::Conversation { messages, .. } = &mut self.mode {
                     messages.loading = true;
                     messages.error = None;
@@ -1222,7 +1265,6 @@ impl CmailScreen {
         frame.render_widget(block, area);
 
         let out_rows = self.outgoing_rows();
-        let notice_rows = self.notice_rows(inner.width);
         // The indicator only claims a row while it is live, so an idle thread
         // renders exactly as it did before there was one.
         let typing = self.typing_label(now_epoch_millis());
@@ -1230,12 +1272,13 @@ impl CmailScreen {
         // The composer grows as the draft soft-wraps, but never past the point
         // where the conversation it belongs to would be squeezed out. One row
         // of hints sits under it either way.
-        let cap =
-            composer::max_rows(&self.draft)
-                .min(inner.height.saturating_sub(
-                    out_rows + notice_rows + typing_rows + composer::MIN_CHAT_ROWS + 1,
-                ))
-                .max(1);
+        let cap = composer::max_rows(&self.draft)
+            .min(
+                inner
+                    .height
+                    .saturating_sub(out_rows + typing_rows + composer::MIN_CHAT_ROWS + 1),
+            )
+            .max(1);
         let footer_rows = if self.composing {
             self.composer_rows(inner.width, cap) + 1
         } else {
@@ -1246,7 +1289,6 @@ impl CmailScreen {
             .constraints([
                 Constraint::Min(1),
                 Constraint::Length(out_rows),
-                Constraint::Length(notice_rows),
                 Constraint::Length(typing_rows),
                 Constraint::Length(footer_rows),
             ])
@@ -1358,38 +1400,42 @@ impl CmailScreen {
                 ListItem::new(lines)
             },
         );
+        let layout_of = |m: &CmailMessage| {
+            let layout = body_layout.with_revealed(self.revealed.contains(&m.id));
+            match rows_for(m) {
+                Some(rows) => layout.with_image_rows(rows),
+                None => layout,
+            }
+        };
+        let pane_top = i32::from(messages_area.y);
+        let pane_bottom = pane_top + i32::from(messages_area.height);
+        // The first message may be cut off at the top, so its rows begin *above*
+        // the pane. Signed, because a thread drawn near the top of the screen can
+        // lose more rows than the pane's own y.
+        let mut y = pane_top - i32::from(win.top);
+        let mut drawn: Vec<(&CmailMessage, i32)> = Vec::new();
+        for (n, m) in messages.items.iter().enumerate().skip(win.first) {
+            if y >= pane_bottom {
+                break;
+            }
+            // Separators, then the speaker header, then the body.
+            let lead = lead_lines.borrow().get(n).copied().unwrap_or(0);
+            drawn.push((m, y + i32::from(lead) + 1));
+            y += i32::from(heights.get(n).copied().unwrap_or(0));
+        }
         // Paint each reserved gap, now the list has settled. Positions come
         // from the same `heights` the pane was laid out with, plus the
         // separator count the closure just recorded, so a day divider above a
         // picture shifts it by exactly as much as it shifted the text.
         if let (Some(picker), Some(rows_reserved)) = (picker, image_rows) {
             let target = Size::new(u16::try_from(body_width).unwrap_or(u16::MAX), rows_reserved);
-            let leads = lead_lines.borrow();
             let mut protocols = self.image_protocols.borrow_mut();
             let bytes = self.image_bytes.borrow();
-            let pane_top = i32::from(messages_area.y);
-            let pane_bottom = pane_top + i32::from(messages_area.height);
-            // The first message may be cut off at the top, so its rows begin
-            // *above* the pane. Signed, because a thread drawn near the top of
-            // the screen can lose more rows than the pane's own y.
-            let mut y = pane_top - i32::from(win.top);
-            for (n, m) in messages.items.iter().enumerate().skip(win.first) {
-                if y >= pane_bottom {
-                    break;
-                }
-                let h = heights.get(n).copied().unwrap_or(0);
-                let item_layout = body_layout.with_revealed(self.revealed.contains(&m.id));
-                let item_layout = match rows_for(m) {
-                    Some(rows) => item_layout.with_image_rows(rows),
-                    None => item_layout,
-                };
+            for &(m, body_top) in &drawn {
                 if let Some((url, above, gap_rows)) =
-                    chat::image_gap(chat::ChatMessage::from(m), item_layout)
+                    chat::image_gap(chat::ChatMessage::from(m), layout_of(m))
                 {
-                    let lead = leads.get(n).copied().unwrap_or(0);
-                    // Separators, then the speaker header, then the body rows
-                    // above the gap.
-                    let top = y + i32::from(lead) + 1 + i32::from(above);
+                    let top = body_top + i32::from(above);
                     // Clipped at the bottom only: the encoder builds a block of
                     // rows top-down, so a band the pane cuts into from *above*
                     // is left out rather than drawn from the wrong row. It is
@@ -1415,7 +1461,10 @@ impl CmailScreen {
                                         protocols.insert(url.clone(), (proto, target));
                                     }
                                     Err(e) => {
+                                        // Not tried again on every redraw, and
+                                        // the `[image]` chip comes back.
                                         tracing::debug!(error = %e, url = %url, "cmail image encode failed");
+                                        self.note_image_failed(&url);
                                     }
                                 }
                             }
@@ -1431,67 +1480,36 @@ impl CmailScreen {
                         }
                     }
                 }
-                y += i32::from(h);
             }
         }
 
-        // Attachment chips become clickable links only after the pane is drawn,
-        // and only against the very rect it was drawn into. Gated on the
-        // `hyperlinks` config like every other OSC 8 surface in the client, so
-        // turning it off really does leave the chips as plain text.
+        // Attachment chips become clickable once the pane has drawn, each where
+        // its own message put it, with the very layout that drew it: a pane-wide
+        // one still listed the `[image]` chip that a drawn picture replaces, and
+        // the next message's chip then opened that picture. Gated on the
+        // `hyperlinks` config like every other OSC 8 surface in the client.
         if crate::config::get().hyperlinks {
-            // Only the rows the list actually drew, which start at the offset it
-            // just settled on. Handing over chips for scrolled-off messages
-            // would slide every link onto the wrong message's attachment.
-            //
-            // A message the pane cut off at the top is skipped outright, and the
-            // scan starts below the rows it kept: a chip clipped away would be
-            // the first mismatch, and `apply_chip_links` stops there, so it
-            // would take every link under it with it. Losing the links on one
-            // half-shown message is the cheaper failure, and they are back one
-            // row of scrolling later.
-            let head = if win.top > 0 {
-                heights
-                    .get(win.first)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(win.top)
-            } else {
-                0
-            };
-            let scan = Rect {
-                y: messages_area.y.saturating_add(head),
-                height: messages_area.height.saturating_sub(head),
-                ..messages_area
-            };
-            let chips = chat::collect_chips(
-                messages
-                    .items
-                    .iter()
-                    .skip(if win.top > 0 {
-                        win.first + 1
-                    } else {
-                        win.first
-                    })
-                    .map(chat::ChatMessage::from),
-                body_layout,
-            );
-            chat::apply_chip_links(frame.buffer_mut(), scan, &chips, theme);
+            for &(m, body_top) in &drawn {
+                chat::link_chips(
+                    frame.buffer_mut(),
+                    messages_area,
+                    body_top,
+                    chat::ChatMessage::from(m),
+                    layout_of(m),
+                );
+            }
         }
 
         if out_rows > 0 {
             self.render_outgoing(frame, layout[1], theme);
         }
-        if notice_rows > 0 {
-            self.render_notice(frame, layout[2], theme);
-        }
         if let Some(label) = typing {
-            self.render_typing(frame, layout[3], theme, &label);
+            self.render_typing(frame, layout[2], theme, &label);
         }
         let scrolled_up = messages.selected + 1 < messages.items.len();
         self.render_conversation_footer(
             frame,
-            layout[4],
+            layout[3],
             theme,
             messages.next_cursor.is_some(),
             scrolled_up,
@@ -1625,7 +1643,7 @@ impl CmailScreen {
                 ) {
                     hint.push_str("o open · ");
                 }
-                if chat::has_spoiler(&m.extras) {
+                if chat::can_reveal(&m.extras) {
                     hint.push_str(if self.revealed.contains(&m.id) {
                         "v hide · "
                     } else {
@@ -1649,7 +1667,7 @@ impl CmailScreen {
             CmailMode::Conversation { conversation, .. } => conversation.conversation_id.clone(),
             _ => return CmailIntent::None,
         };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = super::input::is_chord(&key);
 
         // Ctrl+R retries failed optimistic sends, from either sub-mode.
         if ctrl && key.code == KeyCode::Char('r') {
@@ -1744,7 +1762,6 @@ impl CmailScreen {
                     failed: false,
                 });
                 self.draft.clear();
-                self.notice = None;
                 CmailIntent::SendMessage {
                     conversation_id: conversation_id.to_string(),
                     content,
@@ -1854,14 +1871,15 @@ impl CmailScreen {
         }
     }
 
-    /// `v`: reveal the selected message's spoiler, or hide it again.
+    /// `v`: reveal the selected message's spoiler or, for one a text style
+    /// rewrites, the original; again to undo it.
     ///
-    /// Only messages that actually carry the `spoiler` style respond, so the
-    /// key cannot silently mark an ordinary message as read-through.
+    /// Only messages it changes anything about respond, so the key cannot
+    /// silently mark an ordinary message as read-through.
     fn toggle_selected_spoiler(&mut self) -> CmailIntent {
         let Some(id) = self
             .selected_message()
-            .filter(|m| chat::has_spoiler(&m.extras))
+            .filter(|m| chat::can_reveal(&m.extras))
             .map(|m| m.id.clone())
         else {
             return CmailIntent::None;
@@ -2028,7 +2046,13 @@ fn message_row_heights(
             Some(rows) => layout.with_image_rows(rows),
             None => layout,
         };
-        heights.push(extra.saturating_add(chat::message_height(m.into(), item_layout, 1)));
+        let own = if is_local_notice(m) {
+            // Drawn without a speaker row; measured by the function that draws.
+            u16::try_from(notice_rows(m, &Theme::cyber(), layout).len()).unwrap_or(u16::MAX)
+        } else {
+            chat::message_height(m.into(), item_layout, 1)
+        };
+        heights.push(extra.saturating_add(own));
     }
     heights
 }
@@ -2066,7 +2090,7 @@ fn conversation_item(c: &CmailConversation, theme: &Theme) -> ListItem<'static> 
     let preview = c
         .last_message
         .as_ref()
-        .map(|m| one_line(&chat::summary_text(&m.extras, &m.content)))
+        .map(|m| one_line(&chat::list_summary(&m.extras, &m.content)))
         .unwrap_or_else(|| "no messages yet".to_string());
     // Header: avatar + display name, with the @handle muted alongside when a
     // separate display name is set.
@@ -2120,12 +2144,24 @@ fn presence_from_other(entry: &CmailPresence, other: &CmailUser) -> bool {
 /// The header stays even for a `/me` action, whose body row already names the
 /// sender, because it is the only thing carrying the timestamp and the `→ you`
 /// marker that tells the two sides of a 1:1 thread apart.
+/// A local notice's rows. The theme changes their colour, never their number.
+fn notice_rows(
+    m: &CmailMessage,
+    theme: &Theme,
+    layout: chat::BodyLayout<'_>,
+) -> Vec<Line<'static>> {
+    chat::notice_lines(&m.content, m.sender_id == NOTICE_CONTINUED, theme, layout)
+}
+
 fn message_lines(
     m: &CmailMessage,
     other: &CmailUser,
     theme: &Theme,
     layout: chat::BodyLayout<'_>,
 ) -> Vec<Line<'static>> {
+    if is_local_notice(m) {
+        return notice_rows(m, theme, layout);
+    }
     let when = format_epoch_millis_relative(m.timestamp);
     // The other side's messages align left with their name; the local user's own
     // outgoing messages are marked "you", accent-coloured and arrow-prefixed, so
@@ -2180,7 +2216,7 @@ fn local_datetime(ms: i64) -> Option<time::OffsetDateTime> {
     let secs = ms.div_euclid(1000);
     time::OffsetDateTime::from_unix_timestamp(secs)
         .ok()
-        .map(|t| t.to_offset(crate::config::get().tz_offset))
+        .map(|t| crate::config::in_zone(t, crate::config::get().tz_offset))
 }
 
 /// Calendar-day key (year, day-of-year) for grouping messages into date buckets.
@@ -3646,16 +3682,42 @@ mod tests {
     }
 
     #[test]
-    fn a_help_reply_is_shown_until_esc() {
+    fn a_help_reply_joins_the_thread_and_every_line_can_be_reached() {
         // § Commands: `/help` "Returns the command list as { data: { reply } };
-        // posts nothing". It used to be thrown away.
+        // posts nothing". It was clipped at ten rows with no way to scroll.
         let mut s = open_with_messages(vec![message("m1", "hi", 1_000)], None);
-        s.show_notice("c1", "commands: /me /dice /coin");
-        assert!(screen_text(&s, 70, 14).contains("/coin"));
-        s.show_notice("other", "not for this thread");
+        let help: Vec<String> = (0..40)
+            .map(|i| format!("/command{i} does a thing"))
+            .collect();
+        s.finish_command("c1", "/help");
+        s.append_notice("c1", &help.join("\n"));
+        assert!(screen_text(&s, 70, 14).contains("/command39"));
+        for _ in 0..39 {
+            s.handle_key(key(KeyCode::Char('k')));
+        }
+        let top = screen_text(&s, 70, 14);
+        assert!(top.contains("*** /command0 "), "{top}");
+        assert!(!top.contains("you ·"), "nobody sent it: {top}");
+
+        s.append_notice("other", "not for this thread");
         assert!(!screen_text(&s, 70, 14).contains("not for this"));
-        assert_eq!(s.handle_escape(), Some(CmailIntent::None));
-        assert!(!screen_text(&s, 70, 14).contains("/coin"));
+    }
+
+    #[test]
+    fn a_notice_cannot_be_deleted() {
+        let mut s = open_with_messages(vec![], None);
+        s.append_notice("c1", "commands: /me\n/dice");
+        assert_eq!(s.handle_key(key(KeyCode::Char('d'))), CmailIntent::None);
+        assert!(!screen_text(&s, 70, 14).contains("d delete"));
+    }
+
+    #[test]
+    fn a_page_read_before_a_delete_does_not_undo_it() {
+        let mut s = open_with_messages(vec![mine("m1", "secret", 1_000)], None);
+        assert!(s.mark_deleted("c1", "m1"));
+        s.apply_messages("c1", true, Ok((vec![mine("m1", "secret", 1_000)], None)));
+        let text = screen_text(&s, 70, 14);
+        assert!(!text.contains("secret"), "{text}");
     }
 
     // ---- deleting your own message (v0.9.8 § Delete a Message) -------------
@@ -3987,5 +4049,20 @@ mod tests {
             .expect("the first line is drawn");
         assert!(!rows[at].contains("second"), "{rows:#?}");
         assert!(rows[at + 1].contains("second line"), "{rows:#?}");
+    }
+
+    #[test]
+    fn v_shows_the_original_of_a_rewritten_message() {
+        let mut s = CmailScreen::new();
+        s.apply_conversations(Ok(vec![convo("c1", "alice")]));
+        s.open_conversation("c1");
+        let styled = message_with("m1", "elite speak", 1, styled("l33t"));
+        s.apply_messages("c1", true, Ok((vec![styled], None)));
+        s.composing = false;
+        let shown = screen_text(&s, 80, 14);
+        assert!(!shown.contains("elite speak"), "{shown}");
+        assert!(shown.contains("v reveal"), "{shown}");
+        s.handle_key(key(KeyCode::Char('v')));
+        assert!(screen_text(&s, 80, 14).contains("elite speak"));
     }
 }

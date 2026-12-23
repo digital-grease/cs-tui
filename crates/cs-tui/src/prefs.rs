@@ -1,8 +1,7 @@
 //! Local UI preferences — saved to `<XDG_CONFIG_HOME>/cs-tui/prefs.json`.
 //!
 //! Unlike the session, prefs survive logout and are read *before* login, so the
-//! chosen theme styles the login screen too. Nothing here is sensitive, so the
-//! file keeps default permissions (the session file is the one chmod'd 0600).
+//! chosen theme styles the login screen too.
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use crate::session::SessionError;
+use crate::session::{replace_file, SessionError};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Prefs {
@@ -153,11 +152,7 @@ impl Prefs {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, bytes)?;
-        // Same directory, so this is atomic on every platform we target.
-        fs::rename(&tmp, path)?;
+        replace_file(path, &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
 }

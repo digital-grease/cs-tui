@@ -83,13 +83,14 @@ impl ImageSharpness {
     }
 }
 
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, ThemeKind};
 
-/// Parsed `config.toml`. Lenient: unknown keys are ignored, a key with a bad
-/// value is dropped on its own, and only an unreadable file falls back to
-/// defaults (see [`Config::load_reporting`]). Never blocks startup.
+/// Parsed `config.toml`. Lenient, through [`Config::load_reporting`]: an unknown
+/// key or one with a bad value is dropped on its own and named to the reader,
+/// and only a file TOML cannot read falls back to defaults. Never blocks
+/// startup.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     // --- startup ---
     /// Default theme: `cyber` | `c64` | `vt320` | `dark` | `vapor` | `paper` |
@@ -161,7 +162,7 @@ pub struct Config {
 /// Hex/named overrides for the eight theme colors. Any omitted color keeps the
 /// built-in default.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Colors {
     pub background: Option<String>,
     pub foreground: Option<String>,
@@ -187,6 +188,16 @@ pub enum SelectionStyle {
     Bar,
 }
 
+impl SelectionStyle {
+    fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fill" => Some(Self::Fill),
+            "bar" => Some(Self::Bar),
+            _ => None,
+        }
+    }
+}
+
 /// Whether the app paints a screen background, controlling terminal transparency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackgroundMode {
@@ -201,6 +212,17 @@ pub enum BackgroundMode {
     Opaque,
 }
 
+impl BackgroundMode {
+    fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "theme" => Some(Self::Theme),
+            "transparent" => Some(Self::Transparent),
+            "opaque" => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+}
+
 /// How list timestamps render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeFormat {
@@ -208,6 +230,16 @@ pub enum TimeFormat {
     Relative,
     /// "2026-05-31 14:30" in the configured timezone.
     Absolute,
+}
+
+impl TimeFormat {
+    fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "relative" => Some(Self::Relative),
+            "absolute" => Some(Self::Absolute),
+            _ => None,
+        }
+    }
 }
 
 /// Resolved display + behavior prefs, installed once into a process global.
@@ -398,24 +430,6 @@ const TEMPLATE: &str = r##"# cs-tui configuration. Edit and restart cs-tui.
 #  remembered separately and overrides this on the next launch.)
 #theme = "cyber"
 
-# Custom palette. Set `theme = "custom"` above (or cycle to it in-app) to use it.
-# Each value is one of:
-#   - a hex color:   "#1e1e2e"  /  "#abc"  /  "1e1e2e"
-#   - "reset"        the terminal's own default color
-#   - an ANSI index  "0" .. "255"
-# Any color you omit falls back to the built-in default.
-#[colors]
-#background = "reset"
-#foreground = "#cdd6f4"
-#muted      = "#6c7086"
-#accent     = "#89b4fa"
-#heading    = "#89b4fa"   # panel/screen titles; defaults to accent when unset
-#success    = "#a6e3a1"
-#error      = "#f38ba8"
-#warning    = "#f9e2af"
-#border     = "#585b70"
-#selection  = "#313244"   # background fill of the selected list row
-
 # Selected-row emphasis:
 #   "fill" — fill the whole selected row with the `selection` color (default)
 #   "bar"  — just the ▌ bar + bold-accent text, no fill
@@ -589,6 +603,29 @@ const TEMPLATE: &str = r##"# cs-tui configuration. Edit and restart cs-tui.
 
 # API base URL (overrides the built-in default).
 #api_base = "https://api.cyberspace.online"
+
+# ── Custom palette ───────────────────────────────────────────────────────────
+
+# Keep this section last. In TOML everything after `[colors]` belongs to it, so
+# a setting further down would not be read as one of the settings above.
+#
+# Set `theme = "custom"` (or cycle to it in-app) to use it.
+# Each value is one of:
+#   - a hex color:   "#1e1e2e"  /  "#abc"  /  "1e1e2e"
+#   - "reset"        the terminal's own default color
+#   - an ANSI index  "0" .. "255"
+# Any color you omit falls back to the built-in default.
+#[colors]
+#background = "reset"
+#foreground = "#cdd6f4"
+#muted      = "#6c7086"
+#accent     = "#89b4fa"
+#heading    = "#89b4fa"   # panel/screen titles; defaults to accent when unset
+#success    = "#a6e3a1"
+#error      = "#f38ba8"
+#warning    = "#f9e2af"
+#border     = "#585b70"
+#selection  = "#313244"   # background fill of the selected list row
 "##;
 
 impl Config {
@@ -602,18 +639,26 @@ impl Config {
     /// unreadable file, plus a one-line message for the reader when the file
     /// had something wrong with it, to show on screen at startup.
     ///
-    /// A bad value no longer costs every other setting. The whole file used to
+    /// A bad value does not cost every other setting. The whole file used to
     /// fall back to defaults on one type error (`image_height = "20"`), noted
     /// only in the log, which quietly undid the privacy opt-outs along with it:
     /// `circ_presence = false`, `cmail_typing = false`, `update_check = false`.
-    /// Now each top-level key is checked on its own and only the ones that do
-    /// not fit are dropped, by name. A file TOML cannot read at all still means
-    /// defaults, but the reader is told.
+    /// So does a misspelt key, or a file that cannot be opened. Each key is
+    /// checked on its own, the ones that do not fit are dropped, and the reader
+    /// is told which.
     pub fn load_reporting(path: &Path) -> (Self, Option<String>) {
-        let Ok(text) = fs::read_to_string(path) else {
-            return (Self::default(), None); // missing/unreadable → defaults
+        let (cfg, warning) = match fs::read(path) {
+            // Bytes that are not UTF-8 are most likely in a comment, and a
+            // comment is no reason to lose the settings around it.
+            Ok(bytes) => Self::parse_reporting(&String::from_utf8_lossy(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            Err(e) => (
+                Self::default(),
+                Some(format!(
+                    "config.toml could not be opened ({e}); using defaults"
+                )),
+            ),
         };
-        let (cfg, warning) = Self::parse_reporting(&text);
         if let Some(w) = &warning {
             tracing::warn!(path = %path.display(), "{w}");
         }
@@ -622,10 +667,9 @@ impl Config {
 
     /// The parsing half of [`Self::load_reporting`], split out for tests.
     fn parse_reporting(text: &str) -> (Self, Option<String>) {
-        if let Ok(cfg) = toml::from_str::<Self>(text) {
-            return (cfg, None);
-        }
-        let table = match toml::from_str::<toml::Table>(text) {
+        // Some Windows editors start a UTF-8 file with a byte order mark.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut table = match toml::from_str::<toml::Table>(text) {
             Ok(table) => table,
             Err(e) => {
                 let detail = e.to_string();
@@ -638,28 +682,102 @@ impl Config {
                 );
             }
         };
-        let mut kept = toml::Table::new();
-        let mut dropped = Vec::new();
-        for (key, value) in table {
-            let mut single = toml::Table::new();
-            single.insert(key.clone(), value.clone());
-            if toml::Value::Table(single).try_into::<Self>().is_ok() {
-                kept.insert(key, value);
-            } else {
-                dropped.push(key);
+        move_settings_out_of_colors(&mut table);
+
+        let (mut invalid, mut unknown) = (Vec::new(), Vec::new());
+        let mut sort_out = |table: toml::Table, section: &str| -> toml::Table {
+            let mut kept = toml::Table::new();
+            for (key, value) in table {
+                let fit = if section.is_empty() {
+                    fit::<Self>(&key, &value)
+                } else {
+                    fit::<Colors>(&key, &value)
+                };
+                match fit {
+                    Fit::Good => {
+                        kept.insert(key, value);
+                    }
+                    Fit::BadValue => invalid.push(format!("{section}{key}")),
+                    Fit::UnknownKey => unknown.push(format!("{section}{key}")),
+                }
             }
+            kept
+        };
+        if let Some(toml::Value::Table(colors)) = table.get_mut("colors") {
+            *colors = sort_out(std::mem::take(colors), "colors.");
         }
-        let cfg = toml::Value::Table(kept)
+        let cfg = toml::Value::Table(sort_out(table, ""))
             .try_into::<Self>()
             .unwrap_or_default();
-        dropped.sort();
-        let warning = (!dropped.is_empty()).then(|| {
+        invalid.extend(cfg.unreadable_values());
+        invalid.sort();
+        unknown.sort();
+
+        let mut parts = Vec::new();
+        if !invalid.is_empty() {
+            parts.push(format!("ignored invalid {}", invalid.join(", ")));
+        }
+        if !unknown.is_empty() {
+            parts.push(format!("no such setting: {}", unknown.join(", ")));
+        }
+        let warning = (!parts.is_empty()).then(|| {
             format!(
-                "config.toml: ignored invalid {} (everything else applied)",
-                dropped.join(", ")
+                "config.toml: {} (everything else applied)",
+                parts.join("; ")
             )
         });
         (cfg, warning)
+    }
+
+    /// Settings that hold text of the right type but not a value this app
+    /// knows, by name. [`Self::to_runtime`] uses the default for each.
+    fn unreadable_values(&self) -> Vec<String> {
+        fn check(
+            value: Option<&str>,
+            name: &str,
+            readable: impl Fn(&str) -> bool,
+        ) -> Option<String> {
+            value.filter(|v| !readable(v)).map(|_| name.to_string())
+        }
+        let mut out: Vec<String> = [
+            check(self.theme.as_deref(), "theme", |v| {
+                ThemeKind::parse(v).is_some()
+            }),
+            check(self.selection.as_deref(), "selection", |v| {
+                SelectionStyle::parse(v).is_some()
+            }),
+            check(self.background_mode.as_deref(), "background_mode", |v| {
+                BackgroundMode::parse(v).is_some()
+            }),
+            check(self.time_format.as_deref(), "time_format", |v| {
+                TimeFormat::parse(v).is_some()
+            }),
+            check(self.timezone.as_deref(), "timezone", |v| {
+                parse_tz(v).is_some()
+            }),
+            check(self.image_sharpness.as_deref(), "image_sharpness", |v| {
+                ImageSharpness::parse(v).is_some()
+            }),
+            check(
+                self.graphics_protocol.as_deref(),
+                "graphics_protocol",
+                |v| GraphicsProtocol::parse(v).is_some(),
+            ),
+            check(self.start_section.as_deref(), "start_section", |v| {
+                parse_section(v).is_some()
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if let Some(colors) = &self.colors {
+            for (name, value) in colors.named() {
+                out.extend(check(value, &format!("colors.{name}"), |v| {
+                    parse_color(v).is_some()
+                }));
+            }
+        }
+        out
     }
 
     /// Write the fully-commented template to `path` if it doesn't exist yet, so
@@ -682,30 +800,21 @@ impl Config {
     }
 
     /// Resolve the runtime display/behavior prefs (strings → enums/offsets),
-    /// keeping the default for anything unset or unparseable.
+    /// keeping the default for anything unset or unparseable. What did not
+    /// parse is reported when the file is loaded, not here.
     pub fn to_runtime(&self) -> Runtime {
         let d = Runtime::default();
         // Parsed once and kept as an `Option`, because chat and the feeds
         // default differently but must both obey an explicit choice.
-        let explicit_time_format = match self.time_format.as_deref().map(str::to_ascii_lowercase) {
-            Some(s) if s == "absolute" => Some(TimeFormat::Absolute),
-            Some(s) if s == "relative" => Some(TimeFormat::Relative),
-            Some(other) => {
-                tracing::warn!(value = other, "unknown time_format; using the defaults");
-                None
-            }
-            None => None,
-        };
+        let explicit_time_format = self.time_format.as_deref().and_then(TimeFormat::parse);
         Runtime {
             time_format: explicit_time_format.unwrap_or(d.time_format),
             explicit_time_format,
-            tz_offset: match self.timezone.as_deref() {
-                Some(s) => parse_tz(s).unwrap_or_else(|| {
-                    tracing::warn!(value = s, "unparseable timezone; using utc");
-                    d.tz_offset
-                }),
-                None => d.tz_offset,
-            },
+            tz_offset: self
+                .timezone
+                .as_deref()
+                .and_then(parse_tz)
+                .unwrap_or(d.tz_offset),
             tz_configured: self.timezone.as_deref().and_then(parse_tz).is_some(),
             compact: self.compact.unwrap_or(d.compact),
             preview_length: self
@@ -717,13 +826,11 @@ impl Config {
             // to no image, on the same reasoning as the protocol override
             // below: getting this wrong should cost the override, not the
             // feature.
-            image_sharpness: match self.image_sharpness.as_deref() {
-                Some(s) => ImageSharpness::parse(s).unwrap_or_else(|| {
-                    tracing::warn!(value = s, "unknown image_sharpness; using crisp");
-                    d.image_sharpness
-                }),
-                None => d.image_sharpness,
-            },
+            image_sharpness: self
+                .image_sharpness
+                .as_deref()
+                .and_then(ImageSharpness::parse)
+                .unwrap_or(d.image_sharpness),
             // An unreadable name falls back to probing rather than to no
             // images: getting this wrong should cost the override, not the
             // feature.
@@ -732,13 +839,11 @@ impl Config {
                 .as_deref()
                 .and_then(GraphicsProtocol::parse),
             animate_styles: self.animate_styles.unwrap_or(d.animate_styles),
-            start_section: match self.start_section.as_deref() {
-                Some(s) => parse_section(s).unwrap_or_else(|| {
-                    tracing::warn!(value = s, "unknown start_section; using feed");
-                    d.start_section
-                }),
-                None => d.start_section,
-            },
+            start_section: self
+                .start_section
+                .as_deref()
+                .and_then(parse_section)
+                .unwrap_or(d.start_section),
             nsfw: self.nsfw.unwrap_or(d.nsfw),
             editor: self.editor.clone().filter(|s| !s.trim().is_empty()),
             // Blank means "unset", not "spawn nothing": a browser of "" or "  "
@@ -770,30 +875,84 @@ impl Config {
                 .shuffle_genre
                 .as_deref()
                 .and_then(cs_api::normalize_genre),
-            selection: match self.selection.as_deref().map(str::to_ascii_lowercase) {
-                Some(s) if s == "fill" => SelectionStyle::Fill,
-                Some(s) if s == "bar" => SelectionStyle::Bar,
-                Some(other) => {
-                    tracing::warn!(value = other, "unknown selection; using fill");
-                    d.selection
-                }
-                None => d.selection,
-            },
-            background_mode: match self.background_mode.as_deref().map(str::to_ascii_lowercase) {
-                Some(s) if s == "theme" => BackgroundMode::Theme,
-                Some(s) if s == "transparent" => BackgroundMode::Transparent,
-                Some(s) if s == "opaque" => BackgroundMode::Opaque,
-                Some(other) => {
-                    tracing::warn!(value = other, "unknown background_mode; using theme");
-                    d.background_mode
-                }
-                None => d.background_mode,
-            },
+            selection: self
+                .selection
+                .as_deref()
+                .and_then(SelectionStyle::parse)
+                .unwrap_or(d.selection),
+            background_mode: self
+                .background_mode
+                .as_deref()
+                .and_then(BackgroundMode::parse)
+                .unwrap_or(d.background_mode),
         }
     }
 }
 
+/// Whether one key of a table is one `T` has, holding a value it can take.
+enum Fit {
+    Good,
+    BadValue,
+    UnknownKey,
+}
+
+fn fit<T: serde::de::DeserializeOwned>(key: &str, value: &toml::Value) -> Fit {
+    let single = toml::Table::from_iter([(key.to_string(), value.clone())]);
+    match toml::Value::Table(single).try_into::<T>() {
+        Ok(_) => Fit::Good,
+        // The one wording serde uses for `deny_unknown_fields`.
+        Err(e) if e.to_string().contains("unknown field") => Fit::UnknownKey,
+        Err(_) => Fit::BadValue,
+    }
+}
+
+/// Put settings written under `[colors]` where they belong.
+///
+/// The starter file used to have that section near the top, so uncommenting it
+/// and then anything below it, `circ_presence = false` say, put that setting
+/// inside the palette. It was ignored there, and the reader stayed visible in
+/// every room believing otherwise. `selection` is both a colour and a setting;
+/// its value tells them apart.
+fn move_settings_out_of_colors(table: &mut toml::Table) {
+    let Some(toml::Value::Table(colors)) = table.get_mut("colors") else {
+        return;
+    };
+    let misplaced: Vec<String> = colors
+        .iter()
+        .filter(|(key, value)| match fit::<Colors>(key, value) {
+            Fit::UnknownKey => matches!(fit::<Config>(key, value), Fit::Good),
+            _ => *key == "selection" && value.as_str().and_then(SelectionStyle::parse).is_some(),
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    let moved: Vec<(String, toml::Value)> = misplaced
+        .into_iter()
+        .filter_map(|key| colors.remove(&key).map(|value| (key, value)))
+        .collect();
+    for (key, value) in moved {
+        tracing::info!(key, "config.toml: a setting under [colors] was applied");
+        // One written in its own place wins.
+        table.entry(key).or_insert(value);
+    }
+}
+
 impl Colors {
+    /// Every color this section sets, by its key.
+    fn named(&self) -> [(&'static str, Option<&str>); 10] {
+        [
+            ("background", self.background.as_deref()),
+            ("foreground", self.foreground.as_deref()),
+            ("muted", self.muted.as_deref()),
+            ("accent", self.accent.as_deref()),
+            ("heading", self.heading.as_deref()),
+            ("success", self.success.as_deref()),
+            ("error", self.error.as_deref()),
+            ("warning", self.warning.as_deref()),
+            ("border", self.border.as_deref()),
+            ("selection", self.selection.as_deref()),
+        ]
+    }
+
     fn to_theme(&self, base: Theme) -> Theme {
         let mut t = base;
         apply(&mut t.background, self.background.as_deref());
@@ -810,17 +969,11 @@ impl Colors {
     }
 }
 
+/// Set `field` when `spec` is a color. One that is not is named to the reader at
+/// startup (see [`Config::load_reporting`]).
 fn apply(field: &mut Color, spec: Option<&str>) {
-    if let Some(s) = spec {
-        match parse_color(s) {
-            Some(c) => *field = c,
-            None => {
-                tracing::warn!(
-                    value = s,
-                    "unrecognized color in config.toml; keeping default"
-                );
-            }
-        }
+    if let Some(c) = spec.and_then(parse_color) {
+        *field = c;
     }
 }
 
@@ -968,8 +1121,8 @@ pub fn format_chat_time_with(t: OffsetDateTime, format: TimeFormat, offset: UtcO
     match format {
         TimeFormat::Relative => format_relative(t),
         TimeFormat::Absolute => {
-            let now = OffsetDateTime::now_utc().to_offset(offset);
-            let t = t.to_offset(offset);
+            let now = in_zone(OffsetDateTime::now_utc(), offset);
+            let t = in_zone(t, offset);
             let tt = t.time();
             // A bare clock is right for today and actively misleading for
             // anything older: scrollback from three days ago reads as if it
@@ -993,7 +1146,7 @@ pub fn format_chat_time_with(t: OffsetDateTime, format: TimeFormat, offset: UtcO
 /// Absolute "YYYY-MM-DD HH:MM" in the configured timezone.
 #[must_use]
 pub fn format_absolute(t: OffsetDateTime) -> String {
-    let t = t.to_offset(get().tz_offset);
+    let t = in_zone(t, get().tz_offset);
     let (d, tt) = (t.date(), t.time());
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
@@ -1005,8 +1158,17 @@ pub fn format_absolute(t: OffsetDateTime) -> String {
     )
 }
 
+/// `t` as the clocks in `offset` show it. A time so close to the first or last
+/// year there is that its local date falls outside is left as it is: converting
+/// it panics, and the number came from someone else.
+#[must_use]
+pub fn in_zone(t: OffsetDateTime, offset: UtcOffset) -> OffsetDateTime {
+    t.checked_to_offset(offset).unwrap_or(t)
+}
+
 fn format_relative(t: OffsetDateTime) -> String {
-    let secs = (OffsetDateTime::now_utc() - t).whole_seconds();
+    // A sender's clock can be ahead of this one.
+    let secs = (OffsetDateTime::now_utc() - t).whole_seconds().max(0);
     if secs < 60 {
         format!("{secs}s ago")
     } else if secs < 3_600 {
@@ -1016,7 +1178,7 @@ fn format_relative(t: OffsetDateTime) -> String {
     } else if secs < 30 * 86_400 {
         format!("{}d ago", secs / 86_400)
     } else {
-        let d = t.to_offset(get().tz_offset).date();
+        let d = in_zone(t, get().tz_offset).date();
         format!("{}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
     }
 }
@@ -1435,18 +1597,100 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_and_bad_values_are_tolerated() {
-        let cfg: Config = toml::from_str(
-            r#"
+    fn unknown_keys_and_bad_values_are_dropped_and_named() {
+        let (cfg, warning) = Config::parse_reporting(
+            r##"
             theme = "c64"
-            wat = 42
+            circ_presense = false
             time_format = "sideways"
-            "#,
-        )
-        .unwrap();
+            timezone = "EST"
+            [colors]
+            accent = "#ff8800"
+            border = "blurple"
+            acent = "#ff8800"
+            "##,
+        );
         assert_eq!(cfg.theme.as_deref(), Some("c64"));
-        // bad time_format falls back to the default
         assert_eq!(cfg.to_runtime().time_format, TimeFormat::Relative);
+        assert!(cfg.colors.is_some_and(|c| c.accent.is_some()));
+        assert_eq!(
+            warning.expect("told"),
+            "config.toml: ignored invalid colors.border, time_format, timezone; \
+             no such setting: circ_presense, colors.acent (everything else applied)"
+        );
+    }
+
+    #[test]
+    fn settings_written_under_colors_still_apply() {
+        // What uncommenting lines of the starter file used to produce.
+        let (cfg, warning) = Config::parse_reporting(
+            r##"
+            nsfw = true
+            [colors]
+            accent = "#89b4fa"
+            selection = "bar"
+            nsfw = false
+            circ_presence = false
+            cmail_typing = false
+            update_check = false
+            "##,
+        );
+        assert_eq!(warning, None);
+        assert_eq!(cfg.circ_presence, Some(false));
+        assert_eq!(cfg.cmail_typing, Some(false));
+        assert_eq!(cfg.update_check, Some(false));
+        assert_eq!(cfg.nsfw, Some(true), "one in its own place wins");
+        assert_eq!(cfg.to_runtime().selection, SelectionStyle::Bar);
+        let colors = cfg.colors.expect("colors");
+        assert_eq!(colors.accent.as_deref(), Some("#89b4fa"));
+        assert_eq!(colors.selection, None);
+        // A palette's own `selection` stays a color.
+        let (cfg, _) = Config::parse_reporting("[colors]\nselection = \"#313244\"");
+        assert!(cfg.selection.is_none() && cfg.colors.is_some_and(|c| c.selection.is_some()));
+    }
+
+    #[test]
+    fn the_starter_file_works_with_everything_uncommented() {
+        let text: String = TEMPLATE
+            .lines()
+            .map(|line| {
+                let setting = line.strip_prefix('#').filter(|rest| {
+                    rest.starts_with('[')
+                        || rest.split_once('=').is_some_and(|(key, _)| {
+                            let key = key.trim_end();
+                            !key.is_empty()
+                                && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                        })
+                });
+                format!("{}\n", setting.unwrap_or(line))
+            })
+            .collect();
+        let table: toml::Table = toml::from_str(&text).expect("toml");
+        for key in ["selection", "circ_presence", "update_check", "api_base"] {
+            assert!(table.contains_key(key), "{key} is not a top-level setting");
+        }
+        let (cfg, warning) = Config::parse_reporting(&text);
+        assert_eq!(warning, None);
+        assert!(cfg.colors.is_some_and(|c| c.selection.is_some()));
+    }
+
+    #[test]
+    fn a_file_that_is_not_plain_utf8_keeps_its_settings() {
+        let dir = std::env::temp_dir().join(format!("cs-tui-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("config.toml");
+        for bytes in [
+            &b"# caf\xe9\ncirc_presence = false\n"[..],
+            b"\xef\xbb\xbfcirc_presence = false\n",
+        ] {
+            fs::write(&path, bytes).expect("write");
+            let (cfg, warning) = Config::load_reporting(&path);
+            assert_eq!((cfg.circ_presence, warning), (Some(false), None));
+        }
+        // Not there is normal; there and unreadable is not.
+        assert!(Config::load_reporting(&dir.join("none.toml")).1.is_none());
+        assert!(Config::load_reporting(&dir).1.is_some());
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]
@@ -1490,5 +1734,17 @@ mod tests {
         }
         assert!(parse_color("#ff8800").is_some());
         assert!(parse_color("f80").is_some());
+    }
+
+    #[test]
+    fn a_time_at_the_edge_is_shown_rather_than_crashing() {
+        use time::macros::{datetime, offset};
+        let last = datetime!(9999-12-31 23:59:59 UTC);
+        assert_eq!(
+            format_chat_time_with(last, TimeFormat::Absolute, offset!(+1)),
+            "12-31 23:59"
+        );
+        let ahead = OffsetDateTime::now_utc() + time::Duration::seconds(30);
+        assert_eq!(format_relative(ahead), "0s ago");
     }
 }

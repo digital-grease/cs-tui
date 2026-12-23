@@ -82,7 +82,7 @@ pub struct Guild {
     /// [`Guild::headcount`] for the total rather than either count alone.
     #[serde(default, deserialize_with = "null_as_default")]
     pub apprentice_count: u32,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
     /// Caller's membership, populated by `GET /v1/guilds/:slug` and absent (so
     /// `false`/`None`) in list responses.
@@ -111,19 +111,19 @@ impl Guild {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuildMembership {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", deserialize_with = "crate::types::null_as_default")]
     pub membership_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub guild_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub guild_slug: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub user_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub username: String,
     #[serde(default)]
     pub role: Option<GuildRole>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub joined_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub display_name: Option<String>,

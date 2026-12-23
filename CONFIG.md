@@ -8,9 +8,14 @@ changes apply on restart.
 Point at a different file with `--config <path>` or `$CS_TUI_CONFIG`. An
 explicit path must already exist; only the default location is auto-created.
 
-A setting with a value of the wrong type is skipped on its own, and cs-tui says
-which one at startup; everything else in the file still applies. A file that is
-not valid TOML at all falls back to the defaults, and cs-tui says that too.
+A setting with a value cs-tui cannot use is skipped on its own, and so is one
+whose name it does not know. cs-tui says which at startup, and everything else in
+the file still applies. A file that is not valid TOML at all falls back to the
+defaults, and cs-tui says that too.
+
+Keep `[colors]` at the end of the file. In TOML everything after a section
+header belongs to that section. Older starter files had `[colors]` near the top,
+so cs-tui still applies a setting it finds in there.
 
 ## Appearance
 

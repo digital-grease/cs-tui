@@ -100,6 +100,74 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Decode an optional timestamp, reading anything that is not an RFC 3339
+/// string as absent.
+///
+/// A timestamp only labels a record. One in another shape must not cost the
+/// reader the record, so it is logged and left off, as [`null_as_default`]
+/// does for a null.
+pub(crate) fn lenient_time<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<OffsetDateTime>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| {
+        let parsed = value.as_str().and_then(|s| {
+            OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        });
+        if parsed.is_none() {
+            tracing::warn!("unreadable timestamp on a record; leaving it off");
+        }
+        parsed
+    }))
+}
+
+/// Decode a list record by record, leaving out the ones that cannot be read.
+///
+/// Decoding a page as one `Vec<T>` made it all or nothing: a single record
+/// with a value of the wrong type failed the page, so the whole screen showed
+/// an error, and the same page failed again on every retry. When *no* record
+/// can be read the shape itself has changed, and that is still an error:
+/// reporting it as an empty list would hide it.
+pub(crate) fn readable_records<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut records = Vec::with_capacity(raw.len());
+    let mut first_error = None;
+    for value in raw {
+        match serde_json::from_value(value) {
+            Ok(record) => records.push(record),
+            Err(e) => {
+                // The error only: a record can be a private note or message.
+                tracing::warn!(error = %e, "unreadable record in a list; leaving it out");
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) if records.is_empty() => Err(serde::de::Error::custom(e)),
+        _ => Ok(records),
+    }
+}
+
+/// [`readable_records`] for one group of a larger reply, where a `null` group
+/// is an empty one.
+pub(crate) fn readable_group<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        Some(raw) => readable_records(raw).map_err(serde::de::Error::custom),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// A post (the spec calls these "entries").
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -183,13 +251,13 @@ pub struct Entry {
 
     /// RFC 3339. Some entries may be missing this in degenerate responses; we
     /// accept `None` rather than refusing to decode.
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 
     /// RFC 3339. Present only once the entry has been edited (v0.8.4 § Edit
     /// Entry: "The entry then carries an `editedAt` timestamp"). The spec's
     /// entry example omits it, so absent decodes as `None`.
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub edited_at: Option<OffsetDateTime>,
 
     #[serde(default, deserialize_with = "null_as_default")]
@@ -254,12 +322,12 @@ pub struct Reply {
     #[serde(default, deserialize_with = "null_as_default")]
     pub attachments: Vec<Attachment>,
 
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 
     /// RFC 3339. Present only once the reply has been edited (v0.8.4 § Edit
     /// Reply: "The reply then carries an `editedAt` timestamp").
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub edited_at: Option<OffsetDateTime>,
 
     #[serde(default, deserialize_with = "null_as_default")]

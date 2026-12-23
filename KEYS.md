@@ -15,6 +15,8 @@ the ends); any other key closes it.
 | `r` | Refresh |
 | `c` | Compose |
 | `Tab` / `Shift+Tab` | Switch sub-tabs (profile, guild) |
+| `Ctrl+F` | Search users, posts and replies |
+| `i` | Turn inline images off or on |
 | `?` | Help overlay |
 | `Esc` | Back, or the menu on a top-level section |
 | `Backspace` | Back |
@@ -34,6 +36,8 @@ digits reach the screen you are on.
 | Post detail | `a` | Attend an event, or stop attending it |
 | Post detail | `A` | Show who is going to an event; again for more, then to hide the list |
 | Post detail | `R` / `Q` | Reply / quote-reply (on a post with replies turned off, they say so instead) |
+| Profile, Info tab | `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | Scroll a long profile |
+| Journal | `J` / `K` | Scroll the text of a long note or revision |
 | Someone else's profile | `P` | Poke them |
 | Your own profile, Posts tab | `E` | Edit the selected post (`e` edits your profile, `P` pins a post) |
 | Guild | `J` then `y` | Join (member if you are not in a guild yet, apprentice otherwise) |
@@ -50,6 +54,9 @@ digits reach the screen you are on.
 | cIRC action menu | `o` | Open the image or GIF, or play the track |
 | cIRC action menu | `v` | Reveal a spoiler, or the original of a rewritten message |
 | cIRC action menu | `m` | Mute the author in this room |
+| cIRC action menu | `y` | Copy the message |
+| cIRC action menu | `p` | Open the author's profile |
+| cIRC action menu | `c` | Start a C-Mail conversation with the author |
 | cIRC action menu | `Esc` | Close the menu, back to the composer |
 | C-Mail conversation | `o` | Open the attachment, or play the track |
 | C-Mail conversation | `v` | Reveal a spoiler, or the original of a rewritten message |

@@ -25,8 +25,9 @@ const MAX_PAGE_LIMIT: u32 = 50;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct User {
-    #[serde(alias = "userId")]
+    #[serde(alias = "userId", deserialize_with = "crate::types::null_as_default")]
     pub id: String,
+    #[serde(deserialize_with = "crate::types::null_as_default")]
     pub username: String,
 
     #[serde(default)]
@@ -106,7 +107,7 @@ pub struct User {
     #[serde(default)]
     pub guild_name: Option<String>,
 
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 }
 
@@ -134,14 +135,15 @@ impl User {
 #[serde(rename_all = "camelCase")]
 pub struct UserGuild {
     /// Id of the guild.
+    #[serde(deserialize_with = "crate::types::null_as_default")]
     pub guild_id: String,
 
     /// Guild slug, the identifier every `/v1/guilds/:slug` route takes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub slug: String,
 
     /// Guild display name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub name: String,
 
     /// Guild icon, typically a single emoji.
@@ -159,7 +161,7 @@ pub struct UserGuild {
     pub role: Option<GuildRole>,
 
     /// When the user joined this guild.
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub joined_at: Option<OffsetDateTime>,
 }
 
@@ -184,16 +186,16 @@ impl UserGuild {
 #[serde(rename_all = "camelCase")]
 pub struct PokeResponse {
     /// Id of the poked user.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub user_id: String,
 
     /// Handle of the poked user, echoed back by the server.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub username: String,
 
     /// True once the nudge was delivered. A refused poke comes back as an
     /// error, not as `poked: false`, so this is true on every success.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub poked: bool,
 }
 
@@ -226,14 +228,7 @@ impl Client {
     /// The `me` form of [`Client::list_user_guilds`]; the ordering, the size
     /// bound and the reason there is no cursor are all documented there.
     pub async fn list_own_guilds(&self) -> Result<Vec<UserGuild>> {
-        self.request::<Vec<UserGuild>, ()>(
-            EndpointKey::UsersListGuilds,
-            Method::GET,
-            "/v1/users/me/guilds",
-            &[],
-            None,
-        )
-        .await
+        self.guild_list("/v1/users/me/guilds").await
     }
 
     /// `GET /v1/users/:username/guilds`, every guild that user is in (API
@@ -241,27 +236,25 @@ impl Client {
     /// apprenticeships oldest first. `ApiError::Api { code: NotFound }` (404)
     /// for an unknown handle.
     ///
-    /// Deliberately **not** routed through the crate's paged request helper,
-    /// unlike every other `list_*` here. A user holds at most six guilds, one
+    /// Returns the guilds alone, unlike every other `list_*` here. A user holds at most six guilds, one
     /// badge plus five apprenticeships, so the spec states outright that the
     /// endpoint has no pagination and `cursor` is always null. Returning the
     /// `(items, cursor)` pair the paged helper produces would hand callers a
     /// cursor that can never be `Some`, implying a second page to fetch and
-    /// inviting a paging loop with no exit condition to get wrong. The body is
-    /// still the ordinary list envelope, and decoding `data` as the whole
-    /// payload simply ignores the null `cursor` beside it.
+    /// inviting a paging loop with no exit condition to get wrong.
     ///
     /// Rate limit: 30/min.
     pub async fn list_user_guilds(&self, username: &str) -> Result<Vec<UserGuild>> {
         let path = format!("/v1/users/{}/guilds", crate::client::seg(username)?);
-        self.request::<Vec<UserGuild>, ()>(
-            EndpointKey::UsersListGuilds,
-            Method::GET,
-            &path,
-            &[],
-            None,
-        )
-        .await
+        self.guild_list(&path).await
+    }
+
+    /// Both guild lists: the ordinary list envelope, its cursor dropped.
+    async fn guild_list(&self, path: &str) -> Result<Vec<UserGuild>> {
+        let (guilds, _always_null) = self
+            .request_page(EndpointKey::UsersListGuilds, Method::GET, path, &[])
+            .await?;
+        Ok(guilds)
     }
 
     /// `GET /v1/users/:username/posts` — that user's entries, newest first.

@@ -4,6 +4,7 @@
 //! - `{ "data": T }` — single object
 //! - `{ "data": [T], "cursor": "next|null" }` — paginated list
 //! - `{ "error": { "code": "X", "message": "Y" } }` — error
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 
 use crate::error::ErrorCode;
@@ -14,7 +15,10 @@ pub(crate) struct Data<T> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: DeserializeOwned"))]
 pub(crate) struct Page<T> {
+    /// Unreadable records are left out rather than failing the page.
+    #[serde(deserialize_with = "crate::types::readable_records")]
     pub data: Vec<T>,
     #[serde(default, deserialize_with = "deserialize_cursor")]
     pub cursor: Cursor,

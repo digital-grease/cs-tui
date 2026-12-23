@@ -103,9 +103,6 @@ const MAX_HELD_MESSAGES: usize = 500;
 /// rendered: [`super::chat::body_lines`] draws a tombstone instead.
 const DELETED_CONTENT: &str = "[DELETED]";
 
-/// Prefixes a local-only notice, the way an IRC client marks its own output.
-const NOTICE_PREFIX: &str = "*** ";
-
 /// Build a local-only notice to append to the open room's transcript.
 ///
 /// These never went to the server and never come back from it: a `/help` reply
@@ -136,6 +133,17 @@ fn local_notice(text: &str, timestamp: i64) -> CircMessage {
     }
 }
 
+/// Turn a message into what § Delete Your Message leaves of it. The server
+/// strips every attachment, style and command result, so the tombstone can't
+/// keep the picture it used to carry.
+fn tombstone(message: &mut CircMessage) {
+    message.content = DELETED_CONTENT.to_string();
+    message.extras = MessageExtras {
+        deleted: true,
+        ..MessageExtras::default()
+    };
+}
+
 /// Whether a patch for a message this client does not hold carries enough to
 /// be that message: its sender and its time. Anything less is a fragment of a
 /// message that scrolled out of reach, and inserting it would show a nameless
@@ -145,6 +153,10 @@ fn patch_is_a_new_message(patch: &cs_api::CircMessagePatch) -> bool {
         && (patch.username.is_some() || patch.user_id.is_some())
         && patch.deleted != Some(true)
 }
+
+/// The `user_id` of a notice that carries on the one above it, so only the
+/// first line of a reply wears the prefix.
+const NOTICE_CONTINUED: &str = "*";
 
 /// Whether this row is a local notice rather than something someone posted.
 ///
@@ -548,6 +560,11 @@ impl CircScreen {
     /// with the select-mode bindings, which is why the mode is safe to unfocus.
     /// The flag-reason prompt is itself a text field, so it captures again while
     /// it is open.
+    /// Whether `d` is waiting for its `y`.
+    pub fn is_confirming_delete(&self) -> bool {
+        matches!(&self.mode, CircMode::Room { select, .. } if select.confirming_delete)
+    }
+
     pub fn is_text_input(&self) -> bool {
         match &self.mode {
             CircMode::Rooms => false,
@@ -746,7 +763,20 @@ impl CircScreen {
             return;
         }
         if initial {
+            // A delete cannot be undone (§ Delete Your Message), so a page
+            // that left before it landed must not bring the text back.
+            let deleted: HashSet<String> = messages
+                .items
+                .iter()
+                .filter(|m| m.extras.deleted)
+                .map(|m| m.id.clone())
+                .collect();
             messages.apply_initial(result);
+            for m in &mut messages.items {
+                if deleted.contains(&m.id) && !m.extras.deleted {
+                    tombstone(m);
+                }
+            }
             let view_len = visible_indices(&messages.items, muted).len();
             if view_len > 0 {
                 messages.selected = view_len - 1;
@@ -784,7 +814,17 @@ impl CircScreen {
         }
         let view = visible_indices(&messages.items, muted);
         let was_at_bottom = view.is_empty() || messages.selected + 1 >= view.len();
-        messages.items.push(local_notice(text, now_ms()));
+        // One row item per line, not one tall block: a block taller than the
+        // pane is cut at its edge, and scrolling moves by item, so the end of a
+        // long `/help` could never be reached.
+        let now = now_ms();
+        for (i, line) in text.lines().enumerate() {
+            let mut notice = local_notice(line, now);
+            if i > 0 {
+                notice.user_id = NOTICE_CONTINUED.to_string();
+            }
+            messages.items.push(notice);
+        }
         messages.loaded = true;
         if was_at_bottom {
             let view_len = visible_indices(&messages.items, muted).len();
@@ -905,13 +945,7 @@ impl CircScreen {
             return;
         }
         if let Some(message) = messages.items.iter_mut().find(|m| m.id == message_id) {
-            message.content = DELETED_CONTENT.to_string();
-            // The server strips every attachment, style and command result on
-            // delete, so the tombstone can't keep the picture it used to carry.
-            message.extras = MessageExtras {
-                deleted: true,
-                ..MessageExtras::default()
-            };
+            tombstone(message);
         }
     }
 
@@ -1128,8 +1162,8 @@ impl CircScreen {
     /// The unread badge counts what the reader has not seen, and the live
     /// stream re-delivers: the REST poll resends a whole page, and a
     /// reconnect replays. Counting raw deliveries would inflate the badge into
-    /// a number that means nothing. A patch is never news either, since it
-    /// changes a message that is already here.
+    /// a number that means nothing. A patch is news only when it is itself a
+    /// new message, by the same rule [`Self::apply_live`] inserts one on.
     ///
     /// Muted authors are skipped: their messages will not be shown, so
     /// advertising them as unread would send the reader looking for something
@@ -1146,11 +1180,15 @@ impl CircScreen {
         updates
             .iter()
             .filter_map(|u| match u {
-                CircMessageUpdate::Full(m) if !m.id.is_empty() => Some(m),
-                _ => None,
+                CircMessageUpdate::Full(m) => Some((&m.id, m.username.as_str())),
+                CircMessageUpdate::Partial { id, patch } if patch_is_a_new_message(patch) => {
+                    Some((id, patch.username.as_deref().unwrap_or_default()))
+                }
+                CircMessageUpdate::Partial { .. } => None,
             })
-            .filter(|m| muted.is_none_or(|set| !set.contains(&m.username.trim().to_lowercase())))
-            .filter(|m| !messages.items.iter().any(|held| held.id == m.id))
+            .filter(|(id, _)| !id.is_empty())
+            .filter(|(_, by)| muted.is_none_or(|set| !set.contains(&by.trim().to_lowercase())))
+            .filter(|(id, _)| !messages.items.iter().any(|held| held.id == **id))
             .count()
     }
 
@@ -1315,13 +1353,7 @@ impl CircScreen {
         }
         match result {
             Ok(()) => {
-                if let Some(pos) = self
-                    .outgoing
-                    .iter()
-                    .position(|o| !o.failed && o.content == content)
-                {
-                    self.outgoing.remove(pos);
-                }
+                self.clear_outgoing(content);
                 if let CircMode::Room { messages, .. } = &mut self.mode {
                     messages.loading = true;
                     messages.error = None;
@@ -1341,12 +1373,33 @@ impl CircScreen {
         }
     }
 
+    /// Resolve a command the server answered without posting (`/help`, the
+    /// `/mute` family). Nothing is reloaded, so nothing is marked loading:
+    /// [`Self::finish_send`] did, and scrolling then stayed refused until the
+    /// next poll, just when there was a reply to scroll through.
+    pub fn finish_command(&mut self, room_id: &str, content: &str) {
+        if matches!(&self.mode, CircMode::Room { room, .. } if room.room_id() == room_id) {
+            self.clear_outgoing(content);
+        }
+    }
+
+    /// Drop the optimistic row for a send that went through.
+    fn clear_outgoing(&mut self, content: &str) {
+        if let Some(pos) = self
+            .outgoing
+            .iter()
+            .position(|o| !o.failed && o.content == content)
+        {
+            self.outgoing.remove(pos);
+        }
+    }
+
     fn handle_room_key(&mut self, key: KeyEvent) -> CircIntent {
         let room_id = match &self.mode {
             CircMode::Room { room, .. } => room.room_id().to_string(),
             CircMode::Rooms => return CircIntent::None,
         };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = super::input::is_chord(&key);
 
         // The roster toggle works from both sub-modes.
         if ctrl && key.code == KeyCode::Char('u') {
@@ -1741,13 +1794,10 @@ impl CircScreen {
                 // rewrite the text (see `ui::styles`), and a flipped sentence is
                 // genuinely hard to read, so the same key that unmasks a spoiler
                 // shows the original. Both are "show me what this really says".
-                let Some((id, revealable)) = self.selected_message(room_id).map(|m| {
-                    let styles = super::styles::TextStyles::from_message(m.extras.style.as_ref());
-                    (
-                        m.id.clone(),
-                        chat::has_spoiler(&m.extras) || styles.substitutes(),
-                    )
-                }) else {
+                let Some((id, revealable)) = self
+                    .selected_message(room_id)
+                    .map(|m| (m.id.clone(), chat::can_reveal(&m.extras)))
+                else {
                     return CircIntent::None;
                 };
                 if !revealable {
@@ -2211,21 +2261,26 @@ impl CircScreen {
         // laid out with and the same `layout_of` the bodies were built from, so
         // this cannot drift from what is on screen the way a re-derived guess
         // would.
+        let pane_top = i32::from(messages_area.y);
+        let pane_bottom = pane_top + i32::from(messages_area.height);
+        // The first message may be cut off at the top, so its rows begin *above*
+        // the pane. Signed, because a room drawn near the top of the screen can
+        // cut off more rows than the pane's own y.
+        let mut y = pane_top - i32::from(win.top);
+        let mut drawn: Vec<(&CircMessage, i32)> = Vec::new();
+        for (&i, &h) in visible.iter().zip(heights.iter()).skip(win.first) {
+            if y >= pane_bottom {
+                break;
+            }
+            // One row for the speaker header, then the body.
+            drawn.push((&messages.items[i], y + 1));
+            y += i32::from(h);
+        }
         if let (Some(picker), Some(_)) = (picker, image_rows) {
             let cols = u16::try_from(body_width).unwrap_or(u16::MAX);
             let mut protocols = self.image_protocols.borrow_mut();
             let bytes = self.image_bytes.borrow();
-            let pane_top = i32::from(messages_area.y);
-            let pane_bottom = pane_top + i32::from(messages_area.height);
-            // The first message may be cut off at the top, so its rows begin
-            // *above* the pane. Signed, because a room drawn near the top of the
-            // screen can cut off more rows than the pane's own y.
-            let mut y = pane_top - i32::from(win.top);
-            for (&i, &h) in visible.iter().zip(heights.iter()).skip(win.first) {
-                if y >= pane_bottom {
-                    break;
-                }
-                let m = &messages.items[i];
+            for &(m, body_top) in &drawn {
                 if let Some((url, above, gap_rows)) =
                     chat::image_gap(ChatMessage::from(m), layout_of(m))
                 {
@@ -2233,9 +2288,7 @@ impl CircScreen {
                     // the ceiling, or a wide picture is letterboxed into rows
                     // the layout never gave it.
                     let target = Size::new(cols, gap_rows);
-                    // One row for the speaker header, then the body rows above
-                    // the gap.
-                    let top = y + 1 + i32::from(above);
+                    let top = body_top + i32::from(above);
                     // Clip against the pane rather than resizing, so a picture
                     // scrolling in from the bottom slides rather than squashes.
                     // Only at the bottom, though: the encoder builds a block of
@@ -2265,7 +2318,10 @@ impl CircScreen {
                                         protocols.insert(url.clone(), (proto, target));
                                     }
                                     Err(e) => {
+                                        // Not tried again on every redraw, and
+                                        // the `[image]` chip comes back.
                                         tracing::debug!(error = %e, url = %url, "circ image encode failed");
+                                        self.note_image_failed(&url);
                                     }
                                 }
                             }
@@ -2284,58 +2340,23 @@ impl CircScreen {
                         }
                     }
                 }
-                y += i32::from(h);
             }
         }
 
-        // Attachment chips become clickable only after the pane has drawn, and
-        // only against the same rect and the same message order. Gated on the
-        // `hyperlinks` config like every other OSC 8 surface in the client, so
-        // turning it off really does leave the chips as plain text.
+        // Attachment chips become clickable once the pane has drawn, each where
+        // its own message put it, with the very layout that drew it. Gated on
+        // the `hyperlinks` config like every other OSC 8 surface in the client,
+        // so turning it off really does leave the chips as plain text.
         if crate::config::get().hyperlinks {
-            // Only the rows the list actually drew, which start at the offset it
-            // just settled on. Handing over chips for scrolled-off messages
-            // would slide every link onto the wrong message's attachment.
-            // Built from `layout_of`, the very layout the bodies were drawn
-            // with, not from a fresh one. A bare layout reserves no image band,
-            // so it still lists the `[image]` chip that a drawn picture
-            // suppresses; `apply_chip_links` walks chips against the runs it
-            // finds on screen and stops at the first mismatch, so that one
-            // phantom entry silently killed *every* attachment link in a room
-            // containing an inline image.
-            //
-            // A message the pane cut off at the top is skipped outright, and the
-            // scan starts below the rows it kept: a chip clipped away would be
-            // the first mismatch and would take every link under it with it.
-            // Losing the links on one half-shown message is the cheaper failure,
-            // and it is whole again one row of scrolling later.
-            let head = if win.top > 0 {
-                heights
-                    .get(win.first)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(win.top)
-            } else {
-                0
-            };
-            let scan = Rect {
-                y: messages_area.y.saturating_add(head),
-                height: messages_area.height.saturating_sub(head),
-                ..messages_area
-            };
-            let chips: Vec<chat::ChipLink> = visible
-                .iter()
-                .skip(if win.top > 0 {
-                    win.first + 1
-                } else {
-                    win.first
-                })
-                .flat_map(|&i| {
-                    let m = &messages.items[i];
-                    chat::message_chips(ChatMessage::from(m), layout_of(m))
-                })
-                .collect();
-            chat::apply_chip_links(frame.buffer_mut(), scan, &chips, theme);
+            for &(m, body_top) in &drawn {
+                chat::link_chips(
+                    frame.buffer_mut(),
+                    messages_area,
+                    body_top,
+                    ChatMessage::from(m),
+                    layout_of(m),
+                );
+            }
         }
 
         if out_rows > 0 {
@@ -2561,9 +2582,7 @@ fn select_hint(selected: Option<&CircMessage>, mine: Option<bool>) -> String {
     if !matches!(chat::open_action(&m.extras, &m.content), OpenAction::None) {
         parts.push("o open");
     }
-    if chat::has_spoiler(&m.extras)
-        || super::styles::TextStyles::from_message(m.extras.style.as_ref()).substitutes()
-    {
+    if chat::can_reveal(&m.extras) {
         parts.push("v reveal");
     }
     if mine != Some(true) {
@@ -2821,7 +2840,7 @@ fn circ_message_lines(
     nicks: NickColors,
 ) -> Vec<Line<'static>> {
     if is_local_notice(m) {
-        return notice_lines(&m.content, theme, layout);
+        return chat::notice_lines(&m.content, m.user_id == NOTICE_CONTINUED, theme, layout);
     }
     let for_me = layout
         .mention
@@ -2845,7 +2864,7 @@ fn circ_message_lines(
 ///
 /// **The single place message height is decided.** `heights` used to call
 /// `chat::message_height(.., 1)` for every row, which adds a speaker-header row,
-/// while `circ_message_lines` short-circuits a local notice to `notice_lines`
+/// while `circ_message_lines` short-circuits a local notice to `chat::notice_lines`
 /// and draws no header at all. Every row and every inline image below a notice
 /// was therefore off by one, and the pane's bottom-anchoring was computed from a
 /// total that was too large. Same agreement bug as `body_height` had for image
@@ -2858,39 +2877,6 @@ fn circ_message_height(
     nicks: NickColors,
 ) -> u16 {
     u16::try_from(circ_message_lines(m, theme, layout, nicks).len()).unwrap_or(u16::MAX)
-}
-
-/// A local notice: `*** text`, no speaker row, no timestamp.
-///
-/// Deliberately shaped unlike a message. It has no author and no time, because
-/// nobody said it and it did not happen at a moment in the conversation; it is
-/// the client talking. Continuation rows align under the text rather than under
-/// the prefix, so a wrapped `/help` reply reads as one block.
-fn notice_lines(text: &str, theme: &Theme, layout: BodyLayout<'_>) -> Vec<Line<'static>> {
-    let style = theme.muted_style().add_modifier(Modifier::ITALIC);
-    let pad = " ".repeat(NOTICE_PREFIX.len());
-    let width = layout.width.saturating_sub(NOTICE_PREFIX.len()).max(1);
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    // Each source line wraps on its own, so a multi-line reply (which `/help`
-    // is) keeps the breaks the server put in it instead of reflowing into one
-    // paragraph.
-    for source in text.lines() {
-        for (i, row) in chat::word_wrap(source, width).into_iter().enumerate() {
-            let lead = if rows.is_empty() && i == 0 {
-                NOTICE_PREFIX
-            } else {
-                pad.as_str()
-            };
-            rows.push(Line::from(Span::styled(format!("{lead}{row}"), style)));
-        }
-    }
-    if rows.is_empty() {
-        rows.push(Line::from(Span::styled(NOTICE_PREFIX.to_string(), style)));
-    }
-    if let Some(max) = layout.max_rows {
-        rows.truncate(max.max(1));
-    }
-    rows
 }
 
 fn circ_message_header(
@@ -3454,6 +3440,49 @@ mod tests {
         for line in ["line one", "line two", "line three"] {
             assert!(joined.contains(line), "{line} survived:\n{joined}");
         }
+    }
+
+    #[test]
+    fn a_reply_taller_than_the_pane_can_be_scrolled_to_its_first_line() {
+        let mut s = open("general");
+        s.apply_messages("general", true, Ok((vec![], None)));
+        s.finish_command("general", "/help");
+        let help: Vec<String> = (0..40).map(|i| format!("/command{i} here")).collect();
+        s.append_notice("general", &help.join("\n"));
+        assert!(render_rows(&s, 14).join("\n").contains("/command39 "));
+        for _ in 0..39 {
+            s.handle_key(key(KeyCode::Up));
+        }
+        let top = render_rows(&s, 14).join("\n");
+        assert!(top.contains("*** /command0 "), "{top}");
+        assert_eq!(top.matches("***").count(), 1, "one block, one prefix");
+    }
+
+    #[test]
+    fn a_page_read_before_a_delete_does_not_undo_it() {
+        let mut s = open("general");
+        let page = || Ok((vec![message("m1", "trinity", "secret", 1)], None));
+        s.apply_messages("general", true, page());
+        s.apply_deleted("general", "m1");
+        s.apply_messages("general", true, page());
+        assert!(!render_rows(&s, 14).join("\n").contains("secret"));
+    }
+
+    #[test]
+    fn a_new_message_that_arrives_as_a_patch_is_counted() {
+        let mut s = open("general");
+        s.apply_messages("general", true, Ok((vec![], None)));
+        let patch = |id: &str, timestamp| CircMessageUpdate::Partial {
+            id: id.into(),
+            patch: cs_api::CircMessagePatch {
+                username: Some("trinity".into()),
+                content: Some("hi".into()),
+                timestamp,
+                ..Default::default()
+            },
+        };
+        let updates = [patch("m1", Some(5)), patch("m0", None)];
+        assert_eq!(s.count_unheld("general", &updates), 1, "a fragment is not");
     }
 
     #[test]

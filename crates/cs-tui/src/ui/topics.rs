@@ -166,7 +166,7 @@ impl TopicsScreen {
         // the narrowed list. (Esc, intercepted by the app, closes the box.)
         if self.filter.is_some() {
             match key.code {
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c) if !super::input::is_chord(&key) => {
                     if let Some(q) = self.filter.as_mut() {
                         q.push(c);
                     }

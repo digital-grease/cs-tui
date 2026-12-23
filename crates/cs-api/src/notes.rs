@@ -19,24 +19,25 @@ const MAX_CONTENT_LEN: usize = 32_768;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Note {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", deserialize_with = "crate::types::null_as_default")]
     pub note_id: String,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub author_id: String,
 
+    #[serde(deserialize_with = "crate::types::null_as_default")]
     pub content: String,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub topics: Vec<String>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub revision_number: u32,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub deleted: bool,
 
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 }
 
@@ -44,12 +45,13 @@ pub struct Note {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteRevision {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub revision_number: u32,
+    #[serde(deserialize_with = "crate::types::null_as_default")]
     pub content: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub topics: Vec<String>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 }
 
@@ -127,8 +129,13 @@ impl Client {
 
     /// `PATCH /v1/notes/:id` — update an existing note. Creates a new revision;
     /// the previous content remains accessible via the revisions endpoint.
+    ///
+    /// Topics are not checked here. The body carries all of them, the ones the
+    /// note already had included, and a list the server once accepted must not
+    /// stop an edit of the text. Check a list the reader typed with
+    /// [`crate::validate_topics`].
     pub async fn update_note(&self, note_id: &str, content: &str, topics: &[String]) -> Result<()> {
-        validate_note_input(content, topics)?;
+        validate_note_content(content)?;
         let body = NoteBody { content, topics };
         let path = format!("/v1/notes/{}", crate::client::seg(note_id)?);
         // The spec doesn't document the response shape; ignore it.
@@ -153,6 +160,12 @@ impl Client {
 }
 
 fn validate_note_input(content: &str, topics: &[String]) -> Result<()> {
+    validate_note_content(content)?;
+    // The entry rule (§ Create Entry), which § Create Note's topics share.
+    crate::entries::validate_topics(topics)
+}
+
+fn validate_note_content(content: &str) -> Result<()> {
     if content.trim().is_empty() {
         return Err(ApiError::Config("note content cannot be empty".into()));
     }
@@ -161,8 +174,7 @@ fn validate_note_input(content: &str, topics: &[String]) -> Result<()> {
             "note content exceeds {MAX_CONTENT_LEN} characters"
         )));
     }
-    // The entry rule (§ Create Entry), which § Create Note's topics share.
-    crate::entries::validate_topics(topics)
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]

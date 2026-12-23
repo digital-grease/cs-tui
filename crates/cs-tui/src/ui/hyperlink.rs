@@ -15,17 +15,18 @@
 //! the open and close across two cells would let the active-link state bleed onto
 //! whatever unrelated cells the diff happens to redraw between them.
 //!
-//! [`find_link_targets`] + [`apply_link_targets`] make every URL in a rendered
-//! paragraph clickable: the first scans the logical lines for URLs, the second
-//! overlays the links after the paragraph is drawn. They're split so the caller
-//! can hand the lines to the (consuming) `Paragraph` in between.
+//! Where each link sits comes from the wrapper ([`super::cells::Wrapped`]), which
+//! records it while it lays the text out. [`linkify_run`] then checks that the
+//! screen shows exactly that text before linking it, so a link can never land on
+//! anything but the URL it opens.
 
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
+use std::num::NonZeroU16;
+
+use super::cells::{self, LinkRun, Wrapped};
 
 /// ESC, the lead byte of every escape/OSC sequence.
 const ESC: char = '\u{1b}';
@@ -56,152 +57,101 @@ pub fn osc8(url: &str, text: &str) -> String {
     format!("{ESC}]8;;{url}{ESC}\\{text}{ESC}]8;;{ESC}\\")
 }
 
-/// Turn a horizontal run of already-painted cells into an OSC 8 hyperlink.
+/// Put `symbol`, an escape sequence that prints `cells` columns, into the cell at
+/// (`x`, `y`), and keep the diff off the cells it covers.
 ///
-/// Starting at (`x`, `y`) in `buf`, the visible glyphs already on screen (e.g. a
-/// URL a paragraph drew) are collected up to the first blank cell, the row's
-/// right edge, or `max_cols` columns — whichever comes first. Those glyphs become
-/// the link's visible text and `url` its target: the first cell's symbol is
-/// replaced with the atomic OSC 8 sequence, and the rest of the run is flagged
-/// `skip` so the diff keeps the glyphs the terminal printed from that sequence.
-/// Cell styling (colour/underline) is left untouched. Returns the number of
-/// columns linked, or 0 when there was nothing to link.
-///
-/// Guard: the collected glyphs must be a prefix of `url`. If they aren't, the
-/// position was wrong (e.g. word-wrap moved the URL to another row) and the run
-/// is left untouched rather than wrapping unrelated text.
-pub fn linkify_run(buf: &mut Buffer, x: u16, y: u16, url: &str, max_cols: u16) -> u16 {
-    let area = buf.area;
-    let target = url.trim();
-    if max_cols == 0
-        || target.is_empty()
-        || y < area.y
-        || y >= area.y.saturating_add(area.height)
-        || x < area.x
-    {
-        return 0;
-    }
-    // Don't run past the row's right edge or the caller's column budget.
-    let limit = (area.x.saturating_add(area.width)).min(x.saturating_add(max_cols));
-
-    // Collect the contiguous non-blank glyphs that form the link's visible text.
-    let mut text = String::new();
-    let mut cx = x;
-    while cx < limit {
-        let Some(cell) = buf.cell((cx, y)) else { break };
-        let sym = cell.symbol();
-        if sym.is_empty() || sym == " " {
-            break;
-        }
-        text.push_str(sym);
-        cx += 1;
-    }
-    if cx == x || !target.starts_with(text.as_str()) {
-        return 0;
-    }
-
-    // First cell carries the whole atomic sequence; the trailing cells are
-    // skipped so the diff leaves on screen the glyphs that sequence printed.
-    let sequence = osc8(target, &text);
-    if let Some(cell) = buf.cell_mut((x, y)) {
-        cell.set_symbol(&sequence);
-    }
-    for sx in (x + 1)..cx {
-        if let Some(cell) = buf.cell_mut((sx, y)) {
+/// The width is stated outright. ratatui otherwise measures the symbol, escape
+/// bytes, address and all, takes it for a glyph a hundred columns wide, and
+/// leaves that many of the following cells undrawn: whatever the frame put to
+/// the right of a link, or on the rows below it, never reached the terminal.
+pub(super) fn place_sequence(buf: &mut Buffer, x: u16, y: u16, cells: u16, symbol: &str) {
+    let Some(cell) = buf.cell_mut((x, y)) else {
+        return;
+    };
+    cell.set_symbol(symbol);
+    cell.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::MIN));
+    for x in x.saturating_add(1)..x.saturating_add(cells) {
+        if let Some(cell) = buf.cell_mut((x, y)) {
             cell.set_diff_option(CellDiffOption::Skip);
         }
     }
-    cx - x
 }
 
-/// A URL found on a logical line: the wrapped-row `row` it sits on (counted from
-/// the top of the content, before scroll), the `col` it starts at, its display
-/// `width`, and the target `url`.
-pub struct LinkTarget {
-    row: u32,
-    col: u16,
-    width: u16,
-    url: String,
-}
-
-/// URL schemes we linkify. Each renders with its visible text identical to the
-/// link target, so the on-screen glyphs and the OSC 8 URI always agree (and the
-/// [`linkify_run`] prefix guard holds).
-const SCHEMES: [&str; 4] = ["https://", "http://", "mailto:", "ftp://"];
-
-/// Find every linkifiable URL across `lines` (the logical lines about to be drawn
-/// into a `Wrap { trim: false }` paragraph `wrap_width` columns wide) and record
-/// where each lands. Pair with [`apply_link_targets`] after the paragraph is
-/// drawn. Each URL is anchored to its line's first wrapped row; one that word-wrap
-/// reflows onto a later row is filtered out at apply time by the position guard.
-pub fn find_link_targets(lines: &[Line<'_>], wrap_width: u16) -> Vec<LinkTarget> {
-    let cols = u32::from(wrap_width).max(1);
-    let row_count = |w: u32| if w <= cols { 1 } else { w.div_ceil(cols) + 1 };
-    let mut out = Vec::new();
-    let mut acc: u32 = 0;
-    for line in lines {
-        for (col, width, url) in line_urls(line) {
-            out.push(LinkTarget {
-                row: acc,
-                col,
-                width,
-                url,
-            });
-        }
-        acc += row_count(line.width() as u32);
+/// What the screen shows in `cells` columns from (`x`, `y`) on. A wide glyph
+/// lives in its first cell and leaves the next one blank, so that one is passed
+/// over.
+pub(super) fn text_at(buf: &Buffer, x: u16, y: u16, cells: u16) -> String {
+    let end = x.saturating_add(cells);
+    let mut out = String::new();
+    let mut at = x;
+    while at < end {
+        let Some(cell) = buf.cell((at, y)) else { break };
+        out.push_str(cell.symbol());
+        at = at.saturating_add((cells::width(cell.symbol()) as u16).max(1));
     }
     out
 }
 
-/// Overlay the hyperlinks found by [`find_link_targets`] onto `buf`, given the
-/// paragraph's `area` and vertical `scroll` (in wrapped rows; 0 if it doesn't
-/// scroll). Only targets whose row is on screen, and whose glyphs the buffer
-/// actually shows at the computed spot, are linked.
-pub fn apply_link_targets(buf: &mut Buffer, area: Rect, scroll: u16, targets: &[LinkTarget]) {
-    for t in targets {
-        let rel = i64::from(t.row) - i64::from(scroll);
-        if rel < 0 || rel >= i64::from(area.height) || t.col >= area.width {
-            continue;
-        }
-        let max = t.width.min(area.width - t.col);
-        linkify_run(buf, area.x + t.col, area.y + rel as u16, &t.url, max);
+/// Turn one link's run of already-painted cells into an OSC 8 hyperlink.
+///
+/// `at` is the (column, row) inside `area` where the run starts. The first
+/// cell's symbol is replaced with the atomic OSC 8 sequence, and the rest of the
+/// run is flagged `skip` so the diff keeps the glyphs the terminal printed from
+/// that sequence. Cell styling (colour/underline) is left untouched. Returns
+/// whether the link was made.
+///
+/// Guard: the screen has to show exactly the run's text there. A prefix is not
+/// enough: `https://bank.com` is a prefix of `https://bank.com.evil.example`,
+/// and a post could line the two up so that one opened the other.
+pub(super) fn linkify_run(
+    buf: &mut Buffer,
+    area: Rect,
+    at: (usize, usize),
+    link: &LinkRun,
+) -> bool {
+    let (col, row) = at;
+    let url = link.url.trim();
+    let fits = link.width > 0
+        && col + link.width <= usize::from(area.width)
+        && row < usize::from(area.height);
+    if url.is_empty() || !fits {
+        return false;
     }
+    let (x, y) = (area.x + col as u16, area.y + row as u16);
+    let cells = link.width as u16;
+    if text_at(buf, x, y, cells) != link.text {
+        return false;
+    }
+    place_sequence(buf, x, y, cells, &osc8(url, &link.text));
+    true
 }
 
-/// Render `lines` as a `Wrap { trim: false }` paragraph into `area` (scrolled by
-/// `scroll` wrapped rows), then overlay OSC 8 hyperlinks on every URL — when
-/// `enabled`. The find/apply pair brackets the render so the paragraph can
-/// consume `lines` in between. For the common text-only screen; the post detail,
-/// which interleaves image overlays, drives [`find_link_targets`] /
-/// [`apply_link_targets`] itself.
+/// URL schemes we linkify. Each renders with its visible text identical to the
+/// link target, so the on-screen glyphs and the OSC 8 URI always agree (and the
+/// [`linkify_run`] guard holds).
+const SCHEMES: [&str; 4] = ["https://", "http://", "mailto:", "ftp://"];
+
+/// Word-wrap `lines` into `area`, scrolled by `scroll` rows, with an OSC 8
+/// hyperlink on every URL when `enabled`. Returns how far the text can scroll
+/// before its last row reaches the bottom of `area`.
 pub fn render_linked_paragraph(
     frame: &mut Frame<'_>,
     area: Rect,
-    lines: Vec<Line<'_>>,
-    scroll: u16,
+    lines: &[Line<'_>],
+    scroll: usize,
     enabled: bool,
-) {
-    let targets = if enabled {
-        find_link_targets(&lines, area.width)
-    } else {
-        Vec::new()
-    };
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        area,
-    );
-    if enabled {
-        apply_link_targets(frame.buffer_mut(), area, scroll, &targets);
-    }
+) -> usize {
+    let text = Wrapped::new(lines, area.width);
+    let max = text.rows.len().saturating_sub(usize::from(area.height));
+    text.render(frame, area, scroll.min(max), enabled);
+    max
 }
 
 /// Every URL in plain text, in order, deduplicated.
 ///
 /// Same scheme set and same trailing-punctuation trimming as the on-screen
 /// linkifier, so what a reader can click and what an "open links" key offers
-/// never disagree. Shared with [`line_urls`] through [`scan_urls`].
+/// never disagree. Shared with it through [`scan_urls`].
 ///
 /// ```ignore
 /// for url in hyperlink::urls_in_text(&message.content) { ... }
@@ -211,18 +161,52 @@ pub fn urls_in_text(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();
     for (_, _, url) in scan_urls(&chars) {
-        if !out.iter().any(|u| u == &url) {
-            out.push(url);
+        for url in targets(&url) {
+            if !out.iter().any(|u| u == url) {
+                out.push(url.to_string());
+            }
         }
+    }
+    out
+}
+
+/// What a run of URL characters opens. Usually itself, but a markdown link
+/// labelled with an address (`[https://a.example](https://b.example)`) scans as
+/// one run, and opens what is in its parentheses.
+fn targets(run: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = run;
+    while let Some((_, dest)) = rest.split_once("](") {
+        let mut depth = 0usize;
+        let end = dest
+            .char_indices()
+            .find(|(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => return true,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                false
+            })
+            .map_or(dest.len(), |(at, _)| at);
+        if !dest[..end].is_empty() {
+            out.push(&dest[..end]);
+        }
+        rest = &dest[end..];
+    }
+    if out.is_empty() {
+        out.push(run);
     }
     out
 }
 
 /// Scan `chars` for scheme-led URL tokens, as (start index, end index, url).
 ///
-/// The shared core of [`urls_in_text`] and [`line_urls`]: one definition of
-/// what a URL is, so the clickable text and the openable list cannot drift.
-fn scan_urls(chars: &[char]) -> Vec<(usize, usize, String)> {
+/// The shared core of [`urls_in_text`] and [`super::cells::Wrapped`]: one
+/// definition of what a URL is, so the clickable text and the openable list
+/// cannot drift.
+pub(super) fn scan_urls(chars: &[char]) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -245,32 +229,6 @@ fn scan_urls(chars: &[char]) -> Vec<(usize, usize, String)> {
         i += 1;
     }
     out
-}
-
-/// Find URL tokens on one logical line, each as (start column, display width,
-/// url). Builds the line's text with a per-character column map — so wide glyphs
-/// before a URL shift its column correctly — then scans for scheme-led tokens.
-fn line_urls(line: &Line<'_>) -> Vec<(u16, u16, String)> {
-    let mut chars: Vec<char> = Vec::new();
-    let mut col_of: Vec<u16> = Vec::new();
-    let mut col: u16 = 0;
-    for span in &line.spans {
-        for ch in span.content.chars() {
-            col_of.push(col);
-            chars.push(ch);
-            col = col.saturating_add(UnicodeWidthChar::width(ch).unwrap_or(0) as u16);
-        }
-    }
-    col_of.push(col); // end sentinel
-
-    scan_urls(&chars)
-        .into_iter()
-        .map(|(i, j, url)| {
-            let c0 = col_of[i];
-            let c1 = col_of[j];
-            (c0, c1.saturating_sub(c0), url)
-        })
-        .collect()
 }
 
 /// If one of [`SCHEMES`] starts at `chars[i]` (case-insensitive), its char length.
@@ -311,7 +269,6 @@ fn is_trailing_punct(c: char) -> bool {
 mod tests {
     use super::*;
     use ratatui::style::Style;
-    use ratatui::text::Span;
 
     const ST: &str = "\u{1b}\\"; // string terminator
 
@@ -352,18 +309,33 @@ mod tests {
         buf
     }
 
+    fn run(url: &str, text: &str) -> LinkRun {
+        LinkRun {
+            row: 0,
+            col: 0,
+            width: cells::width(text),
+            text: text.to_string(),
+            url: url.to_string(),
+        }
+    }
+
     #[test]
     fn linkify_run_wraps_the_visible_url_and_skips_trailing_cells() {
         let url = "https://x.example/p";
-        let mut buf = buf_with(url, 40);
-        let cols = linkify_run(&mut buf, 0, 0, url, 40);
-        assert_eq!(cols, url.len() as u16, "every glyph of the URL is linked");
+        let mut buf = buf_with("https://x.example/p more", 40);
+        let area = buf.area;
+        assert!(linkify_run(&mut buf, area, (0, 0), &run(url, url)));
 
-        // The first cell now carries the whole atomic OSC 8 sequence.
-        let first = buf.cell((0, 0)).unwrap().symbol().to_string();
-        assert_eq!(first, osc8(url, url), "first cell holds open+text+close");
-
+        // The first cell now carries the whole atomic OSC 8 sequence, and says
+        // it is one column wide so the diff does not measure the escape bytes.
+        let first = buf.cell((0, 0)).unwrap();
+        assert_eq!(first.symbol(), osc8(url, url));
+        assert_eq!(
+            first.diff_option,
+            CellDiffOption::ForcedWidth(NonZeroU16::MIN)
+        );
         // The remaining covered cells are skipped so the diff won't redraw them.
+        let cols = url.len() as u16;
         for x in 1..cols {
             assert!(
                 buf.cell((x, 0)).unwrap().diff_option == CellDiffOption::Skip,
@@ -378,133 +350,85 @@ mod tests {
     }
 
     #[test]
-    fn linkify_run_stops_at_the_first_blank_cell() {
-        // The URL ends at the space; only those glyphs are linked.
-        let mut buf = buf_with("https://x.com more", 40);
-        let cols = linkify_run(&mut buf, 0, 0, "https://x.com", 40);
-        assert_eq!(cols, "https://x.com".len() as u16, "stops at the space");
-        let first = buf.cell((0, 0)).unwrap().symbol().to_string();
-        assert_eq!(first, osc8("https://x.com", "https://x.com"));
-    }
-
-    #[test]
-    fn linkify_run_truncates_visible_text_to_the_column_budget() {
-        // A long URL that would wrap: only the columns that fit are linked, but the
-        // full URL stays the click target. The visible prefix still satisfies the
-        // prefix guard.
-        let url = "https://x.example/very/long/path/that/would/wrap";
-        let mut buf = buf_with(url, 80);
-        let cols = linkify_run(&mut buf, 0, 0, url, 10);
-        assert_eq!(cols, 10, "limited to the 10-column budget");
-        let first = buf.cell((0, 0)).unwrap().symbol().to_string();
-        assert_eq!(
-            first,
-            osc8(url, &url[..10]),
-            "visible text is the first 10 cols, target is the full URL"
-        );
-    }
-
-    #[test]
-    fn linkify_run_guard_rejects_a_mismatched_position() {
-        // The cells say "hello" but we claim a URL is here — refuse to wrap it.
-        let mut buf = buf_with("hello world", 40);
-        assert_eq!(linkify_run(&mut buf, 0, 0, "https://x.com", 40), 0);
-        assert_eq!(
-            buf.cell((0, 0)).unwrap().symbol(),
-            "h",
-            "buffer left untouched"
-        );
-    }
-
-    #[test]
-    fn linkify_run_is_a_noop_on_a_blank_start_or_empty_url() {
-        let mut buf = buf_with("   url", 40);
-        assert_eq!(
-            linkify_run(&mut buf, 0, 0, "https://x", 40),
-            0,
-            "blank start"
-        );
-        let mut buf2 = buf_with("url", 40);
-        assert_eq!(linkify_run(&mut buf2, 0, 0, "   ", 40), 0, "empty url");
-    }
-
-    fn line(spans: Vec<Span<'static>>) -> Line<'static> {
-        Line::from(spans)
-    }
-
-    #[test]
-    fn line_urls_finds_a_scheme_url_with_its_column_and_width() {
-        // Two-space indent, then the URL (the surfaced-link layout).
-        let l = line(vec![Span::raw("  https://x.example/page")]);
-        let found = line_urls(&l);
-        assert_eq!(found.len(), 1);
-        let (col, width, url) = &found[0];
-        assert_eq!(*col, 2, "URL starts past the indent");
-        assert_eq!(*url, "https://x.example/page");
-        assert_eq!(*width, "https://x.example/page".len() as u16);
-    }
-
-    #[test]
-    fn line_urls_accounts_for_wide_glyphs_before_the_url() {
-        // A width-2 emoji then a label, mirroring the profile website line.
-        let l = line(vec![Span::raw("🔗 site (https://x.com)")]);
-        let found = line_urls(&l);
-        assert_eq!(found.len(), 1);
-        let (col, _w, url) = &found[0];
-        assert_eq!(*url, "https://x.com", "trailing paren trimmed");
-        // "🔗"=2 + " "=1 + "site"=4 + " "=1 + "("=1 => column 9.
-        assert_eq!(*col, 9, "column shifted past the wide emoji");
-    }
-
-    #[test]
-    fn line_urls_ignores_plain_text_and_bare_words() {
-        let l = line(vec![Span::raw("just some words, no link here")]);
-        assert!(line_urls(&l).is_empty());
-    }
-
-    #[test]
-    fn find_and_apply_overlay_a_link_on_the_right_row() {
-        let lines = vec![
-            line(vec![Span::raw("header")]),
-            line(vec![Span::raw("")]),
-            line(vec![Span::raw("  https://x.example/p")]),
-        ];
-        let targets = find_link_targets(&lines, 40);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].row, 2, "URL is on the third logical row");
-
-        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 5));
-        for (y, l) in lines.iter().enumerate() {
-            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-            buf.set_string(0, y as u16, text, Style::default());
+    fn a_link_leaves_everything_around_it_on_the_screen() {
+        // ratatui took the sequence for a glyph as wide as its bytes and never
+        // sent the cells after it, on this row and the ones below.
+        let url = format!("https://x.example/{}", "a".repeat(400));
+        let area = Rect::new(0, 0, 40, 4);
+        let mut next = Buffer::empty(area);
+        next.set_string(0, 0, &url[..20], Style::default());
+        next.set_string(21, 0, "after", Style::default());
+        next.set_string(0, 2, "below", Style::default());
+        assert!(linkify_run(&mut next, area, (0, 0), &run(&url, &url[..20])));
+        let blank = Buffer::empty(area);
+        let sent: Vec<(u16, u16)> = blank.diff(&next).iter().map(|(x, y, _)| (*x, *y)).collect();
+        for at in (21..26).map(|x| (x, 0)).chain((0..5).map(|x| (x, 2))) {
+            assert!(sent.contains(&at), "{at:?} never reached the terminal");
         }
-        apply_link_targets(&mut buf, Rect::new(0, 0, 40, 5), 0, &targets);
-
-        let cell = buf.cell((2, 2)).unwrap().symbol().to_string();
-        assert!(
-            cell.contains("\u{1b}]8;;https://x.example/p\u{1b}\\"),
-            "row 2 carries the hyperlink: {cell:?}"
-        );
     }
 
     #[test]
-    fn apply_skips_targets_scrolled_out_of_view() {
-        let lines = vec![line(vec![Span::raw("  https://x.example/p")])];
-        let targets = find_link_targets(&lines, 40);
-        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 3));
-        buf.set_string(0, 0, "  https://x.example/p", Style::default());
-        // Scrolled down by 5 rows: the only target (row 0) is off-screen.
-        apply_link_targets(&mut buf, Rect::new(0, 0, 40, 3), 5, &targets);
+    fn linkify_run_refuses_a_place_that_shows_something_else() {
+        let area = Rect::new(0, 0, 40, 1);
+        // Another text altogether.
+        let mut buf = buf_with("hello world", 40);
+        let url = "https://x.com";
+        assert!(!linkify_run(&mut buf, area, (0, 0), &run(url, url)));
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "h", "left untouched");
+        // A shorter address that the target only begins with.
+        let mut buf = buf_with("https://bank.com", 40);
+        let evil = "https://bank.com.evil.example/";
+        assert!(!linkify_run(&mut buf, area, (0, 0), &run(evil, evil)));
+        // Off the edge, or nothing to open.
+        let mut buf = buf_with(url, 40);
+        assert!(!linkify_run(&mut buf, area, (39, 0), &run(url, url)));
+        assert!(!linkify_run(&mut buf, area, (0, 3), &run(url, url)));
+        assert!(!linkify_run(&mut buf, area, (0, 0), &run("  ", url)));
+    }
+
+    fn draw(lines: &[Line<'_>], scroll: usize) -> Buffer {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 5)).unwrap();
+        t.draw(|f| {
+            render_linked_paragraph(f, f.area(), lines, scroll, true);
+        })
+        .unwrap()
+        .buffer
+        .clone()
+    }
+
+    #[test]
+    fn a_url_is_linked_where_it_is_drawn() {
+        // A width-2 emoji then a label, mirroring the profile website line, on
+        // the third row of the text.
+        let lines = [
+            Line::raw("header"),
+            Line::raw(""),
+            Line::raw("🔗 site (https://x.com)"),
+            Line::raw("just some words, no link here"),
+        ];
+        let buf = draw(&lines, 0);
+        // "🔗"=2 + " "=1 + "site"=4 + " "=1 + "("=1 => column 9, and the
+        // trailing parenthesis is not part of the address.
         assert_eq!(
-            buf.cell((2, 0)).unwrap().symbol(),
-            "h",
-            "nothing linked when scrolled past"
+            buf.cell((9, 2)).unwrap().symbol(),
+            osc8("https://x.com", "https://x.com")
         );
+        let links = buf.content().iter().filter(|c| c.symbol().contains(ESC));
+        assert_eq!(links.count(), 1);
+    }
+
+    #[test]
+    fn a_link_scrolled_out_of_view_is_not_drawn() {
+        let mut lines = vec![Line::raw("https://x.example/p")];
+        lines.extend((0..9).map(|_| Line::raw("text")));
+        let buf = draw(&lines, 3);
+        assert!(buf.content().iter().all(|c| !c.symbol().contains(ESC)));
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "t");
     }
 
     #[test]
     fn osc8_bytes_reach_the_crossterm_wire() {
-        // The in-memory buffer tests prove apply_link_targets sets the symbol; this
+        // The in-memory buffer tests prove the overlay sets the symbol; this
         // proves the real crossterm backend actually EMITS the escape bytes — the
         // diff drives `Print(symbol)` — so a terminal can act on them. The backend
         // is driven directly (not via `Terminal`) so the test needs no TTY: a real
@@ -527,12 +451,11 @@ mod tests {
 
         // Paint the URL glyphs into a buffer (as a paragraph would), then overlay.
         let area = Rect::new(0, 0, 30, 1);
-        let lines = vec![line(vec![Span::raw("  https://x.example/page")])];
-        let targets = find_link_targets(&lines, area.width);
+        let url = "https://x.example/page";
         let prev = Buffer::empty(area);
         let mut next = Buffer::empty(area);
-        next.set_string(0, 0, "  https://x.example/page", Style::default());
-        apply_link_targets(&mut next, area, 0, &targets);
+        next.set_string(2, 0, url, Style::default());
+        assert!(linkify_run(&mut next, area, (2, 0), &run(url, url)));
 
         // Drive the crossterm backend with the diff and capture what it writes.
         let sink = Sink(Rc::new(RefCell::new(Vec::new())));
@@ -546,5 +469,23 @@ mod tests {
             wire.contains("\u{1b}]8;;https://x.example/page\u{1b}\\"),
             "OSC 8 open sequence must be written to the terminal: {wire:?}"
         );
+    }
+
+    #[test]
+    fn a_link_labelled_with_another_address_opens_its_target() {
+        for (text, want) in [
+            (
+                "[https://bank.example](https://evil.example/x) ok",
+                vec!["https://evil.example/x"],
+            ),
+            (
+                "[https://a.example](https://b.example/a_(b))[https://c.example](https://d.example)",
+                vec!["https://b.example/a_(b)", "https://d.example"],
+            ),
+            ("(see https://x.example/page).", vec!["https://x.example/page"]),
+            ("[docs](https://x.example/page)", vec!["https://x.example/page"]),
+        ] {
+            assert_eq!(urls_in_text(text), want, "{text}");
+        }
     }
 }

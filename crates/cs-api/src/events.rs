@@ -242,7 +242,7 @@ pub struct Attendee {
     #[serde(default, deserialize_with = "null_as_default")]
     pub username: String,
     /// When they said they would come.
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::types::lenient_time")]
     pub created_at: Option<OffsetDateTime>,
 }
 

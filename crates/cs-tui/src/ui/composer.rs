@@ -21,6 +21,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::cells;
 use super::editor::Segment;
 use super::theme::Theme;
 
@@ -390,7 +391,10 @@ pub(super) fn lines(view: &View, theme: &Theme) -> Vec<Line<'static>> {
                 }
                 current = Some(st);
             }
-            buf.push(view.chars[i]);
+            match view.chars[i] {
+                '\t' => buf.push_str(cells::shown("\t")),
+                c => buf.push(c),
+            }
         }
         if let Some(st) = current {
             spans.push(Span::styled(buf, st));
@@ -413,11 +417,28 @@ pub(super) fn lines(view: &View, theme: &Theme) -> Vec<Line<'static>> {
                 spans.extend(run_spans(seg.start..seg.end));
                 return Line::from(spans);
             }
-            let at = view.caret.clamp(seg.start, seg.end);
+            // The whole glyph the caret is on: half of one is another glyph.
+            let caret = view.caret.clamp(seg.start, seg.end);
+            let (mut at, mut end) = (seg.start, seg.start);
+            for glyph in cells::clusters(&view.chars[seg.start..seg.end]) {
+                (at, end) = (end, end + glyph.chars);
+                if caret < end {
+                    break;
+                }
+            }
+            if caret == seg.end {
+                at = seg.end;
+            }
             spans.extend(run_spans(seg.start..at));
             if at < seg.end {
-                spans.push(Span::styled(view.chars[at].to_string(), caret_style));
-                spans.extend(run_spans(at + 1..seg.end));
+                let glyph: String = view.chars[at..end].iter().collect();
+                let glyph = if cells::cluster_width(&glyph) == 0 {
+                    " "
+                } else {
+                    cells::shown(&glyph)
+                };
+                spans.push(Span::styled(glyph.to_string(), caret_style));
+                spans.extend(run_spans(end..seg.end));
             } else {
                 // Caret past the last character of the row.
                 spans.push(Span::styled(" ", caret_style));
@@ -652,5 +673,28 @@ mod tests {
         c.insert_str("1\r2\r\n3");
         assert_eq!(c.text, "a1\n2\n3b");
         assert_eq!(c.cursor, 6, "just after the pasted text");
+    }
+
+    #[test]
+    fn the_caret_covers_a_whole_glyph() {
+        let text = "a❤\u{fe0f}b\t";
+        for (cursor, under) in [
+            (0, "a"),
+            (1, "❤\u{fe0f}"),
+            (2, "❤\u{fe0f}"),
+            (3, "b"),
+            (5, " "),
+        ] {
+            let row = &lines(&layout(text, cursor, 20, 4, ""), &Theme::cyber())[0];
+            let caret: Vec<&str> = row
+                .spans
+                .iter()
+                .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+                .map(|s| s.content.as_ref())
+                .collect();
+            assert_eq!(caret, [under], "at {cursor}");
+            let drawn: usize = row.spans.iter().map(|s| cells::width(&s.content)).sum();
+            assert_eq!(drawn, 2 + 8 + usize::from(cursor == 5), "at {cursor}");
+        }
     }
 }

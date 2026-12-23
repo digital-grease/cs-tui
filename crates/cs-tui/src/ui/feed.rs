@@ -544,7 +544,9 @@ impl FeedScreen {
                                         protocols.insert(url.clone(), (proto, target));
                                     }
                                     Err(e) => {
+                                        // Not tried again on every redraw.
                                         tracing::debug!(error = %e, url = %url, "feed image encode failed");
+                                        self.note_image_failed(&url);
                                     }
                                 }
                             }

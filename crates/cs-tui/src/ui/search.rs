@@ -191,7 +191,7 @@ impl SearchScreen {
                 self.query.pop();
                 SearchIntent::None
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if !super::input::is_chord(&key) => {
                 self.query.push(c);
                 SearchIntent::None
             }
@@ -248,22 +248,28 @@ impl SearchScreen {
             .split(inner);
 
         // Query line.
-        let query_line = if self.editing {
-            Line::from(vec![
-                Span::styled("search: ", theme.muted_style()),
-                Span::styled(self.query.clone(), theme.base()),
-                Span::styled("▏", theme.accent_style()),
-            ])
+        let label = "search: ";
+        let width = usize::from(layout[0].width).saturating_sub(label.len());
+        let mut query_line = Line::from(Span::styled(label, theme.muted_style()));
+        if self.editing {
+            query_line.spans.extend(
+                super::input::windowed_line(&self.query, self.query.chars().count(), width, theme)
+                    .spans,
+            );
         } else {
-            Line::from(vec![
-                Span::styled("search: ", theme.muted_style()),
-                Span::styled(self.query.clone(), theme.base()),
-            ])
-        };
+            query_line.push_span(Span::styled(
+                super::text::truncate_to_width(&self.query, width),
+                theme.base(),
+            ));
+        }
         frame.render_widget(Paragraph::new(query_line), layout[0]);
 
         // Body: grouped results (or status).
-        frame.render_widget(Paragraph::new(self.body_lines(theme)), layout[1]);
+        // Scrolled just far enough to show the selected one.
+        let (lines, selected) = self.body_lines(theme);
+        let skip = (selected + 1).saturating_sub(usize::from(layout[1].height));
+        let lines: Vec<Line<'_>> = lines.into_iter().skip(skip).collect();
+        frame.render_widget(Paragraph::new(lines), layout[1]);
 
         // Footer hint.
         let hint = if self.editing {
@@ -277,22 +283,23 @@ impl SearchScreen {
         );
     }
 
-    fn body_lines(&self, theme: &Theme) -> Vec<Line<'static>> {
+    /// The results, or the status standing in for them, and the line the
+    /// selected result is on.
+    fn body_lines(&self, theme: &Theme) -> (Vec<Line<'static>>, usize) {
+        let status = |text: &str, style| (vec![Line::styled(text.to_string(), style)], 0);
         if self.loading {
-            return vec![Line::from(Span::styled("searching…", theme.accent_style()))];
+            return status("searching…", theme.accent_style());
         }
         if let Some(msg) = &self.error {
-            return vec![Line::from(Span::styled(msg.clone(), theme.error_style()))];
+            return status(msg, theme.error_style());
         }
         let Some(r) = &self.results else {
-            return vec![Line::from(Span::styled(
-                "type a query and press enter",
-                theme.muted_style(),
-            ))];
+            return status("type a query and press enter", theme.muted_style());
         };
         if r.is_empty() {
-            return vec![Line::from(Span::styled("no results", theme.muted_style()))];
+            return status("no results", theme.muted_style());
         }
+        let mut selected = 0;
 
         let mut lines: Vec<Line<'static>> = Vec::new();
         let mut idx = 0usize;
@@ -304,6 +311,9 @@ impl SearchScreen {
                     Some(d) if !d.is_empty() => format!("@{} · {d}", u.username),
                     _ => format!("@{}", u.username),
                 };
+                if idx == sel {
+                    selected = lines.len();
+                }
                 lines.push(result_line(&label, idx == sel, theme));
                 idx += 1;
             }
@@ -315,6 +325,9 @@ impl SearchScreen {
                 // unchecked one by nothing yet; see the module docs.
                 let title = self.post_label(p);
                 let label = format!("{title}  · @{}", p.author_username);
+                if idx == sel {
+                    selected = lines.len();
+                }
                 lines.push(result_line(&label, idx == sel, theme));
                 idx += 1;
             }
@@ -323,11 +336,14 @@ impl SearchScreen {
             lines.push(section_header("Replies", theme));
             for reply in &r.replies {
                 let label = one_line_preview(&reply.content, 70);
+                if idx == sel {
+                    selected = lines.len();
+                }
                 lines.push(result_line(&label, idx == sel, theme));
                 idx += 1;
             }
         }
-        lines
+        (lines, selected)
     }
 }
 
@@ -390,6 +406,7 @@ mod tests {
 
     fn body_text(s: &SearchScreen) -> String {
         s.body_lines(&Theme::cyber())
+            .0
             .iter()
             .map(|l| {
                 l.spans
@@ -456,6 +473,7 @@ mod tests {
         assert!(s.posts_to_check().is_empty());
         let text: Vec<String> = s
             .body_lines(&Theme::cyber())
+            .0
             .iter()
             .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect())
             .collect();

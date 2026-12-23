@@ -209,11 +209,11 @@ pub enum SearchHit {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchPreview {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::readable_group")]
     pub users: Vec<UserHit>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::readable_group")]
     pub posts: Vec<PostHit>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::readable_group")]
     pub replies: Vec<ReplyHit>,
 }
 

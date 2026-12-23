@@ -79,7 +79,7 @@ pub struct NotificationPrefs {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub notifications: NotificationPrefs,
 
     #[serde(default, rename = "filterNSFW")]

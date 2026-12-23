@@ -1,5 +1,5 @@
 //! Top-level App state and event loop.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -239,7 +239,13 @@ pub enum BgEvent {
     ApiSignal(ApiSignal),
     LoginResult(Result<String, String>),
     FeedInitial(Result<(Vec<Entry>, Option<String>), String>),
-    FeedMore(Result<(Vec<Entry>, Option<String>), String>),
+    /// A later page. Every "more" event names the cursor it was asked with, and
+    /// counts only while that is still where the list ends: a page asked for
+    /// before a reload would otherwise be appended past a hole.
+    FeedMore {
+        after: Option<String>,
+        result: Result<(Vec<Entry>, Option<String>), String>,
+    },
     /// The newest feed page from the background poll — prepended without moving
     /// the user's scroll position. Only emitted while the feed is on screen.
     FeedHead(Vec<Entry>),
@@ -300,7 +306,12 @@ pub enum BgEvent {
         conversation_id: String,
         result: Result<Box<CmailTypingResponse>, String>,
     },
-    CmailStarted(Result<CmailConversation, String>),
+    /// `start` is what the C-Mail screen was told to wait for: a conversation
+    /// that arrives after the reader opened another joins the list only.
+    CmailStarted {
+        start: u64,
+        result: Result<CmailConversation, String>,
+    },
     /// The debounce after live mail arrived in the open thread has run out:
     /// mark it read if it is still the one open.
     CmailReadDue {
@@ -409,6 +420,8 @@ pub enum BgEvent {
     /// settings fetch that loads a room's mute list, so opening a room picks up
     /// the reader's choice at no extra request.
     CircNickColors(bool),
+    /// § Settings `defaultPublicPost`, read as a new post is started.
+    PublicByDefault(bool),
     SearchResults(Result<cs_api::SearchPreview, String>),
     /// What reading one search post hit's entry said about its content
     /// warning (see [`super::search`]).
@@ -453,7 +466,10 @@ pub enum BgEvent {
     /// Mark-all-read failed; the optimistic "all read" must be resynced.
     AllNotificationsMarkFailed,
     BookmarksInitial(Result<(Vec<Bookmark>, Option<String>), String>),
-    BookmarksMore(Result<(Vec<Bookmark>, Option<String>), String>),
+    BookmarksMore {
+        after: Option<String>,
+        result: Result<(Vec<Bookmark>, Option<String>), String>,
+    },
     BookmarkRemoved,
     /// A bookmark removal failed; the optimistic local removal must be undone.
     BookmarkRemoveFailed,
@@ -500,6 +516,7 @@ pub enum BgEvent {
     },
     TopicFeedMore {
         slug: String,
+        after: Option<String>,
         result: Result<(Vec<Entry>, Option<String>), String>,
     },
     DetailRepliesInitial {
@@ -508,9 +525,14 @@ pub enum BgEvent {
     },
     DetailRepliesMore {
         post_id: String,
+        after: Option<String>,
         result: Result<(Vec<Reply>, Option<String>), String>,
     },
     OpenPostDetail {
+        /// [`App::nav`] when it was asked for. A post that arrives after the
+        /// reader has gone elsewhere stays closed: pushed over an editor, it
+        /// turned the next letters typed into commands.
+        nav: u64,
         result: Result<Entry, String>,
         highlight_reply_id: Option<String>,
     },
@@ -554,22 +576,26 @@ pub enum BgEvent {
     },
     ProfilePosts {
         target: ProfileTarget,
-        more: bool,
+        /// The cursor of a later page; `None` for the first.
+        after: Option<String>,
         result: Result<(Vec<Entry>, Option<String>), String>,
     },
     ProfileReplies {
         target: ProfileTarget,
-        more: bool,
+        /// The cursor of a later page; `None` for the first.
+        after: Option<String>,
         result: Result<(Vec<Reply>, Option<String>), String>,
     },
     ProfileFollowers {
         target: ProfileTarget,
-        more: bool,
+        /// The cursor of a later page; `None` for the first.
+        after: Option<String>,
         result: Result<(Vec<Follow>, Option<String>), String>,
     },
     ProfileFollowing {
         target: ProfileTarget,
-        more: bool,
+        /// The cursor of a later page; `None` for the first.
+        after: Option<String>,
         result: Result<(Vec<Follow>, Option<String>), String>,
     },
     /// Every guild the viewed profile's owner is in (v0.8.6 § List a User's
@@ -584,22 +610,41 @@ pub enum BgEvent {
         target: ProfileTarget,
         result: Result<Option<String>, String>,
     },
-    ProfileUpdated(Result<User, String>),
+    /// The own profile was changed, by the edit form named or by a pin.
+    ProfileUpdated {
+        form: Option<u64>,
+        result: Result<User, String>,
+    },
     /// Ok carries (post_id, final slug) — the server may suffix the slug on
     /// collision, so we echo what was actually stored.
-    EntryCreated(Result<(String, Option<String>), String>),
-    ReplyCreated(Result<String, String>),
-    EntryDeleted(Result<String, String>),
+    ///
+    /// `form` in this and every other submit result is the id of the compose
+    /// form it came from: the reader may have left it, or be writing another.
+    EntryCreated {
+        form: u64,
+        result: Result<(String, Option<String>), String>,
+    },
+    ReplyCreated {
+        form: u64,
+        post_id: String,
+        result: Result<String, String>,
+    },
+    EntryDeleted {
+        post_id: String,
+        result: Result<(), String>,
+    },
     /// Result of `PATCH /v1/posts/:id` (§ Edit Entry). `Ok` carries only the
     /// echoed post id, so the patch rides along to be folded into the open
     /// screen while the authoritative re-read is in flight.
     EntryEdited {
+        form: u64,
         edit: Box<EntryEdit>,
         result: Result<String, String>,
     },
     /// Result of `PATCH /v1/replies/:id` (§ Edit Reply). `Ok` carries the
     /// echoed reply id; `content` is what was sent, for the same local fold.
     ReplyEdited {
+        form: u64,
         content: String,
         result: Result<String, String>,
     },
@@ -624,21 +669,30 @@ pub enum BgEvent {
     /// token. Tells the cIRC screen which messages are the user's own.
     ViewerIdentity(String),
     NotesInitial(Result<(Vec<Note>, Option<String>), String>),
-    NotesMore(Result<(Vec<Note>, Option<String>), String>),
+    NotesMore {
+        after: Option<String>,
+        result: Result<(Vec<Note>, Option<String>), String>,
+    },
     NoteRevisions {
         note_id: String,
         /// A later page (`true`) or the first (`false`).
         more: bool,
         result: Result<(Vec<NoteRevision>, Option<String>), String>,
     },
-    NoteCreated(Result<String, String>),
-    NoteUpdated(Result<String, String>),
+    /// A journal note was written, new or edited.
+    NoteSaved {
+        form: u64,
+        result: Result<String, String>,
+    },
     /// A journal note delete finished. `Err` carries the message to show.
     NoteDeleted(Result<(), String>),
     SettingsLoaded(Result<Settings, String>),
     SettingsSaved(Result<Settings, String>),
     GuildsInitial(Result<(Vec<Guild>, Option<String>), String>),
-    GuildsMore(Result<(Vec<Guild>, Option<String>), String>),
+    GuildsMore {
+        after: Option<String>,
+        result: Result<(Vec<Guild>, Option<String>), String>,
+    },
     GuildInfo {
         slug: String,
         result: Result<Guild, String>,
@@ -649,6 +703,7 @@ pub enum BgEvent {
     },
     GuildThreadsMore {
         slug: String,
+        after: Option<String>,
         result: Result<(Vec<GuildThread>, Option<String>), String>,
     },
     GuildMembersInitial {
@@ -657,6 +712,7 @@ pub enum BgEvent {
     },
     GuildMembersMore {
         slug: String,
+        after: Option<String>,
         result: Result<(Vec<GuildMembership>, Option<String>), String>,
     },
     GuildJoined {
@@ -680,6 +736,7 @@ pub enum BgEvent {
     /// held, so it can refuse a sixth without spending a join to learn it.
     OwnGuilds(Result<Vec<UserGuild>, String>),
     GuildThreadCreated {
+        form: u64,
         slug: String,
         result: Result<String, String>,
     },
@@ -692,6 +749,105 @@ pub enum BgEvent {
         url: String,
         result: Result<Vec<u8>, String>,
     },
+}
+
+/// Sends background results to the run loop, stamped with the sign-in they
+/// were asked for under.
+///
+/// A task started before a logout can answer after the next account has signed
+/// in. Its results (someone else's mail, or a 401 for a session already
+/// replaced) must not reach that account, so a stale sender refuses to send,
+/// which also ends any loop that stops on a send error.
+#[derive(Clone)]
+pub(crate) struct BgSender {
+    tx: mpsc::UnboundedSender<(u64, BgEvent)>,
+    login: u64,
+    current: Arc<AtomicU64>,
+}
+
+/// The run loop's end of [`BgSender`]. Drops what a past sign-in left queued.
+pub(crate) struct BgReceiver {
+    rx: mpsc::UnboundedReceiver<(u64, BgEvent)>,
+    current: Arc<AtomicU64>,
+}
+
+/// The result had nowhere to go: the app is closing or the sign-in is over.
+#[derive(Debug)]
+pub(crate) struct Unsent;
+
+pub(crate) fn bg_channel() -> (BgSender, BgReceiver) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let current = Arc::new(AtomicU64::new(0));
+    let sender = BgSender {
+        tx,
+        login: 0,
+        current: current.clone(),
+    };
+    (sender, BgReceiver { rx, current })
+}
+
+impl BgSender {
+    pub(crate) fn send(&self, ev: BgEvent) -> Result<(), Unsent> {
+        if !ev.belongs_to(self.login, &self.current) {
+            return Err(Unsent);
+        }
+        self.tx.send((self.login, ev)).map_err(|_| Unsent)
+    }
+
+    /// Nobody will read what this sends, so there is no point going on.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed() || self.login != self.current.load(Ordering::SeqCst)
+    }
+
+    /// The signed-in account is leaving: every clone handed out so far goes
+    /// stale, and this one starts afresh.
+    fn end_login(&mut self) {
+        self.login = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+    }
+}
+
+impl BgReceiver {
+    async fn recv(&mut self) -> Option<BgEvent> {
+        loop {
+            let (login, ev) = self.rx.recv().await?;
+            if ev.belongs_to(login, &self.current) {
+                return Some(ev);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Result<BgEvent, mpsc::error::TryRecvError> {
+        self.rx.try_recv().map(|(_, ev)| ev)
+    }
+}
+
+impl BgEvent {
+    /// Whether an event sent under sign-in `login` may still be handled. The
+    /// update check is about the program, not an account.
+    fn belongs_to(&self, login: u64, current: &AtomicU64) -> bool {
+        login == current.load(Ordering::SeqCst) || matches!(self, Self::UpdateAvailable { .. })
+    }
+}
+
+/// The nearest screen of one kind, on top or under others, optionally the one
+/// that matches a condition.
+///
+/// A result belongs to the screen that asked for it, wherever that is now.
+/// Matching only the top one left whatever `Ctrl+F` or a profile had covered
+/// "loading" (or saving, or sending) for good, with its keys refused.
+macro_rules! held {
+    ($app:expr, $kind:ident) => {
+        held!($app, $kind, s if true)
+    };
+    ($app:expr, $kind:ident, $s:ident if $is:expr) => {
+        std::iter::once(&mut $app.screen)
+            .chain($app.back_stack.iter_mut().rev())
+            .find_map(|screen| match screen {
+                Screen::$kind($s) if $is => Some($s),
+                _ => None,
+            })
+    };
 }
 
 /// Who a fetched image belongs to.
@@ -735,6 +891,44 @@ pub enum Screen {
 impl Screen {
     fn is_login(&self) -> bool {
         matches!(self, Screen::Login(_))
+    }
+
+    /// The id of a form that sends itself, and whether it is being sent.
+    fn form(&self) -> Option<(u64, bool)> {
+        match self {
+            Screen::Compose(s) => Some((s.id, s.submitting)),
+            Screen::EditProfile(s) => Some((s.id, s.submitting)),
+            _ => None,
+        }
+    }
+
+    /// Hand a form the outcome of its submit.
+    fn finish_form(&mut self, result: Result<(), String>) {
+        match self {
+            Screen::Compose(s) => s.finish_submit(result),
+            Screen::EditProfile(s) => s.finish_submit(result),
+            _ => {}
+        }
+    }
+
+    /// Whether this is something being written that is not on its way yet.
+    fn holds_draft(&self) -> bool {
+        matches!(self, Screen::Editor(_)) || self.form().is_some_and(|(_, sending)| !sending)
+    }
+
+    /// Whether a destructive key was pressed and the screen is waiting for the
+    /// `y`. The next key answers that question, whatever it is, so it must not
+    /// be taken by a global shortcut that leaves the question standing.
+    fn awaits_confirmation(&self) -> bool {
+        match self {
+            Screen::Bookmarks(s) => s.confirming_delete.is_some(),
+            Screen::Journal(s) => s.confirming_delete.is_some(),
+            Screen::PostDetail(s) => s.confirming_delete,
+            Screen::Guild(s) => s.confirming.is_some(),
+            Screen::Cmail(s) => s.is_confirming_delete(),
+            Screen::Circ(s) => s.is_confirming_delete(),
+            _ => false,
+        }
     }
 
     /// Screens with inline text entry, where printable keys (like `?`) must
@@ -1132,6 +1326,14 @@ enum Action {
     },
 }
 
+/// What a dead session interrupted. See [`App::apply_pending_logout`].
+struct Drafts {
+    email: String,
+    /// The open ones, bottom first.
+    open: Vec<Screen>,
+    unsent: Vec<Screen>,
+}
+
 pub struct App {
     client: Client,
     theme: Theme,
@@ -1149,8 +1351,8 @@ pub struct App {
     unread_count: UnreadCount,
     cmail_unread_count: u32,
     should_quit: bool,
-    bg_tx: mpsc::UnboundedSender<BgEvent>,
-    bg_rx: mpsc::UnboundedReceiver<BgEvent>,
+    bg_tx: BgSender,
+    bg_rx: BgReceiver,
     /// Open overlay menu, if any (triggered by Esc).
     menu: Option<MenuOverlay>,
     /// The `?` help overlay, when shown. It owns a scroll position, so it is a
@@ -1180,20 +1382,27 @@ pub struct App {
     /// marker clears promptly once the connection returns (instead of waiting
     /// out the poller's current sleep).
     offline_notify: Arc<Notify>,
-    /// Whether the single long-lived unread-count poller has been spawned. It
-    /// outlives logout (idling on the login screen) so re-login reuses it
-    /// instead of stacking duplicates.
-    poller_started: bool,
+    /// The same for the C-Mail poller. One shared `Notify` woke only one of
+    /// the two.
+    cmail_notify: Arc<Notify>,
+    /// The background tasks of the current sign-in: the two unread pollers,
+    /// the unread stream and the feed refresh. Stopped at logout and started
+    /// afresh by the next login, since the stream subscribes to one account.
+    session_tasks: Vec<tokio::task::AbortHandle>,
+    /// Bumped by every navigation, and by every request to open a post. See
+    /// [`BgEvent::OpenPostDetail`].
+    nav: u64,
+    /// Forms the reader left while they were being sent. A refusal must not
+    /// take the text with it, so they wait here for the answer.
+    unsent: Vec<Screen>,
+    /// What was being written when the session ended by itself, kept for the
+    /// same account's next sign-in.
+    drafts: Option<Drafts>,
+    /// Image downloads under way, for [`Self::image_slots`].
+    images_in_flight: Cell<usize>,
     /// True while the Feed is the active screen — gates the background feed
     /// poller so it only fetches while the user is actually viewing the feed.
     feed_active: Arc<AtomicBool>,
-    /// Whether the long-lived feed head-poller has been spawned (mirrors
-    /// `poller_started`; outlives logout).
-    feed_poller_started: bool,
-    /// Whether the long-lived C-Mail unread-count poller has been spawned. It
-    /// runs off-screen like the notifications badge so new private mail is
-    /// discoverable from any section.
-    cmail_poller_started: bool,
     /// Generation counter for the live RTDB C-Mail message stream (mirrors
     /// `topics_epoch`): bumped whenever a conversation is opened or left, so the
     /// prior conversation's stream aborts and any late events it emits are
@@ -1202,7 +1411,10 @@ pub struct App {
     /// A mark-read already scheduled for the open conversation, so a lively
     /// thread costs one `POST /read` per [`CMAIL_READ_DEBOUNCE`] rather than
     /// one per message.
-    cmail_read_due: bool,
+    cmail_read_due: Option<u64>,
+    /// The conversation that received mail while another screen covered it,
+    /// marked read when the reader returns to it.
+    cmail_arrived_covered: Option<String>,
     /// Generation counter for the live cIRC room stream (mirrors
     /// `cmail_stream_epoch`). It also governs the room's presence stream and
     /// its heartbeat, so leaving the room stops all four tasks at once.
@@ -1226,7 +1438,7 @@ pub struct App {
     /// pointing at a dropped room.
     image_modal: Option<(String, Vec<u8>)>,
     /// The modal's encoded protocol and the box it was built for.
-    image_modal_proto: RefCell<Option<(Protocol, Size)>>,
+    image_modal_proto: RefCell<Option<(Option<Protocol>, Size)>>,
     /// A deep-linked room slug waiting for the room list to arrive.
     pending_circ_room: Option<String>,
     /// Where `Esc` should return to from a deep-linked room, when it was not
@@ -1328,6 +1540,16 @@ pub struct App {
     topic_mutes: Vec<String>,
     /// True once we've fetched the follow/mute prefs (reset to retry on failure).
     topic_prefs_loaded: bool,
+    /// Whether they have arrived. A toggle before that would PATCH a list of
+    /// one over the account's whole list.
+    topic_prefs_known: bool,
+    /// The account's "default new posts to public". Private until it is known.
+    public_by_default: bool,
+    /// A save is out. The next one waits for it, or two could land in the
+    /// wrong order and store the older list.
+    topic_prefs_saving: bool,
+    /// Whether the follows and the mutes changed since the last save.
+    topic_prefs_unsaved: (bool, bool),
     /// Bumped at logout. A prefs load carries the value it started under, so
     /// one still in flight from the previous account is dropped rather than
     /// landing as the next account's lists.
@@ -1402,7 +1624,7 @@ impl App {
         theme_kind: ThemeKind,
         custom_theme: Option<Theme>,
     ) -> Self {
-        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        let (bg_tx, bg_rx) = bg_channel();
         let last_email = prefill_email.clone();
         let color_mode = ColorMode::detect();
         let theme = build_theme(theme_kind, custom_theme.as_ref(), color_mode);
@@ -1428,12 +1650,16 @@ impl App {
             toast: None,
             pending_logout: None,
             offline_notify: Arc::new(Notify::new()),
-            poller_started: false,
+            cmail_notify: Arc::new(Notify::new()),
+            session_tasks: Vec::new(),
+            nav: 0,
+            unsent: Vec::new(),
+            drafts: None,
+            images_in_flight: Cell::new(0),
             feed_active: Arc::new(AtomicBool::new(false)),
-            feed_poller_started: false,
-            cmail_poller_started: false,
             cmail_stream_epoch: Arc::new(AtomicU64::new(0)),
-            cmail_read_due: false,
+            cmail_read_due: None,
+            cmail_arrived_covered: None,
             circ_stream_epoch: Arc::new(AtomicU64::new(0)),
             parked_circ: None,
             live_circ_room: None,
@@ -1464,6 +1690,10 @@ impl App {
             topic_follows: Vec::new(),
             topic_mutes: Vec::new(),
             topic_prefs_loaded: false,
+            topic_prefs_known: false,
+            public_by_default: false,
+            topic_prefs_saving: false,
+            topic_prefs_unsaved: (false, false),
             topic_prefs_epoch: 0,
             color_mode,
             now_playing: None,
@@ -1511,87 +1741,67 @@ impl App {
         self.ensure_feed_images_fetched();
     }
 
-    /// Spawn fetches for every image in the open cIRC room.
+    /// Fetch pictures for whichever screen is on top.
     ///
-    /// Cheap to call repeatedly: the screen hands out each URL once per session.
-    /// No-op off cIRC, with images disabled, or on a terminal without graphics,
-    /// which is what keeps a text-only terminal from downloading pictures it can
-    /// never draw.
-    /// Spawn fetches for every image in the open C-Mail conversation.
-    ///
-    /// Same shape and same gating as the cIRC driver: cheap to call repeatedly,
-    /// and a no-op on a terminal that cannot draw pictures, so a text-only
-    /// terminal never downloads one.
-    /// Spawn fetches for every image the feed can show.
-    ///
-    /// Same gating as the other drivers: nothing is downloaded on a terminal
-    /// that cannot draw it.
-    fn ensure_feed_images_fetched(&self) {
+    /// Cheap to call often: a screen hands out each URL once. Nothing is
+    /// downloaded with images off, or on a terminal that cannot draw them.
+    fn ensure_images_fetched(&self) {
+        self.ensure_feed_images_fetched();
+        self.ensure_cmail_images_fetched();
+        self.ensure_circ_images_fetched();
+        self.ensure_detail_images_fetched();
+    }
+
+    /// How many more downloads may start now. A room full of pictures used to
+    /// launch one HTTPS request per URL, all at once; each that lands asks for
+    /// the next ones (see [`BgEvent::ImageFetched`]).
+    fn image_slots(&self) -> usize {
         if !self.images_on || self.picker.is_none() {
-            return;
+            return 0;
         }
+        MAX_IMAGE_FETCHES_AT_ONCE.saturating_sub(self.images_in_flight.get())
+    }
+
+    fn ensure_feed_images_fetched(&self) {
         let Screen::Feed(s) = &self.screen else {
             return;
         };
-        for url in s.image_urls_to_fetch(MAX_IMAGE_FETCHES_AT_ONCE) {
+        for url in s.image_urls_to_fetch(self.image_slots()) {
             self.spawn_fetch_image(ImageOwner::Feed, url);
         }
     }
 
     fn ensure_cmail_images_fetched(&self) {
-        if !self.images_on || self.picker.is_none() {
-            return;
-        }
         let Screen::Cmail(s) = &self.screen else {
             return;
         };
         let Some(id) = s.open_conversation_id().map(str::to_string) else {
             return;
         };
-        for url in s.image_urls_to_fetch(&id, MAX_IMAGE_FETCHES_AT_ONCE) {
+        for url in s.image_urls_to_fetch(&id, self.image_slots()) {
             self.spawn_fetch_image(ImageOwner::CmailConversation(id.clone()), url);
         }
     }
 
     fn ensure_circ_images_fetched(&self) {
-        if !self.images_on || self.picker.is_none() {
-            return;
-        }
         let Screen::Circ(s) = &self.screen else {
             return;
         };
         let Some(room_id) = s.open_room_id().map(str::to_string) else {
             return;
         };
-        // Bounded: a room full of pictures used to launch one detached task and
-        // one HTTPS request per URL, all at once. The rest are picked up by the
-        // next call, which happens on every message that arrives.
-        for url in s.image_urls_to_fetch(&room_id, MAX_IMAGE_FETCHES_AT_ONCE) {
+        for url in s.image_urls_to_fetch(&room_id, self.image_slots()) {
             self.spawn_fetch_image(ImageOwner::CircRoom(room_id.clone()), url);
         }
     }
 
-    /// Spawn fetches for every image the post-detail screen can show — the post's
-    /// and each loaded reply's — skipping any already cached or already requested
-    /// (`mark_requested` dedups, so this is cheap to call repeatedly). The render
-    /// pass decodes and overlays each image inline once its gap scrolls into view.
-    /// No-op off the post-detail screen, with images disabled, or on a terminal
-    /// without graphics support.
+    /// The post's own picture and each loaded reply's.
     fn ensure_detail_images_fetched(&self) {
-        if !self.images_on || self.picker.is_none() {
-            return;
-        }
         let Screen::PostDetail(s) = &self.screen else {
             return;
         };
-        let post_id = s.entry.post_id.clone();
-        for url in s.all_image_urls() {
-            if s.has_image_bytes(&url) {
-                continue;
-            }
-            if s.mark_requested(url.clone()) {
-                self.spawn_fetch_image(ImageOwner::Post(post_id.clone()), url);
-            }
+        for url in s.image_urls_to_fetch(self.image_slots()) {
+            self.spawn_fetch_image(ImageOwner::Post(s.entry.post_id.clone()), url);
         }
     }
 
@@ -1608,35 +1818,48 @@ impl App {
         // knows what a join or a promote there would actually do.
         self.spawn_own_guilds();
         self.goto_root(crate::config::get().start_section);
-        if self.poller_started {
-            // A poller from a previous session is still alive (it idled on the
-            // login screen). Reusing it — rather than spawning a duplicate on
-            // every re-login — keeps exactly one heartbeat; nudge it to re-poll
-            // now with the fresh tokens.
-            self.offline_notify.notify_one();
-        } else {
-            self.spawn_unread_count_poller();
-            self.poller_started = true;
-            // Populate the badge right away: the poller idles a few seconds
-            // before its first tick, so without this the count would stay blank
-            // for that whole settle window at launch.
-            self.spawn_unread_count_once();
+        self.stop_session_tasks();
+        self.session_tasks = vec![
+            self.spawn_unread_count_poller(),
+            self.spawn_cmail_unread_poller(),
+            self.spawn_cmail_conversations_stream(),
+        ];
+        if crate::config::get().feed_autorefresh {
+            self.session_tasks.push(self.spawn_feed_head_poller());
         }
-        // The topics warm-up IS re-spawned every login: logout cleared the cache
-        // and bumped the epoch, so this starts a fresh fill for the new session
-        // (and the epoch bump means any prior run's pages are already discarded).
+        // The pollers let the first render land before their first tick, so
+        // without these the badges would stay blank for that long.
+        self.spawn_unread_count_once();
+        self.spawn_cmail_unread_once();
         self.spawn_topics_prefetch();
-        // Background feed auto-refresh (config-gated). Like the unread poller,
-        // it's a single long-lived task reused across re-logins.
-        if crate::config::get().feed_autorefresh && !self.feed_poller_started {
-            self.spawn_feed_head_poller();
-            self.feed_poller_started = true;
+        self.restore_drafts();
+    }
+
+    fn stop_session_tasks(&mut self) {
+        for task in self.session_tasks.drain(..) {
+            task.abort();
         }
-        if !self.cmail_poller_started {
-            self.spawn_cmail_unread_poller();
-            self.spawn_cmail_conversations_stream();
-            self.cmail_poller_started = true;
-            self.spawn_cmail_unread_once();
+    }
+
+    /// Put back what the last session was writing when it died, if this is the
+    /// same account.
+    fn restore_drafts(&mut self) {
+        let Some(drafts) = self.drafts.take() else {
+            return;
+        };
+        if !drafts
+            .email
+            .trim()
+            .eq_ignore_ascii_case(self.last_email.trim())
+        {
+            return;
+        }
+        self.unsent = drafts.unsent;
+        if !drafts.open.is_empty() {
+            self.toast = Some(Toast::confirmation("your draft is back"));
+        }
+        for screen in drafts.open {
+            self.push_screen(screen);
         }
     }
 
@@ -1706,9 +1929,16 @@ impl App {
             }
         });
 
+        let terminated = terminated();
+        tokio::pin!(terminated);
+
         terminal.draw(|f| self.render(f)).context("terminal draw")?;
         while !self.should_quit {
             tokio::select! {
+                // Killed or hung up on: leave as `q` does, or the user goes on
+                // showing as online and the player keeps playing. Straight out,
+                // since after a hangup there is no terminal left to draw on.
+                () = &mut terminated => break,
                 maybe_ev = input_rx.recv() => {
                     match maybe_ev {
                         Some(ev) => {
@@ -1764,10 +1994,6 @@ impl App {
         Ok(self.update_available.take())
     }
 
-    /// Whether the 1s heartbeat is worth running. It animates the toast
-    /// countdown, and it is also the clock the C-Mail typing indicator needs:
-    /// a flag going stale produces no event to react to, so the row only comes
-    /// down if something re-renders (§ Typing Indicator).
     /// Whether the animation clock should be running.
     ///
     /// Only for the visible cIRC screen: a parked room animating in the
@@ -1776,6 +2002,10 @@ impl App {
         matches!(&self.screen, Screen::Circ(s) if s.wants_animation())
     }
 
+    /// Whether the 1s heartbeat is worth running. It animates the toast
+    /// countdown, and it is also the clock the C-Mail typing indicator needs:
+    /// a flag going stale produces no event to react to, so the row only comes
+    /// down if something re-renders (§ Typing Indicator).
     fn needs_tick(&self) -> bool {
         self.toast.is_some()
             // A published typing flag has to keep the clock running even when
@@ -2029,20 +2259,29 @@ impl App {
         let mut slot = self.image_modal_proto.borrow_mut();
         let stale = slot.as_ref().is_none_or(|(_, built)| *built != target);
         if stale {
-            match super::images::decode_bounded(bytes).and_then(|img| {
+            // A picture that will not decode is remembered as that, or every
+            // redraw would try it again.
+            let proto = super::images::decode_bounded(bytes).and_then(|img| {
                 picker
                     .new_protocol(img, target, Resize::Fit(super::images::filter()))
                     .map_err(|e| e.to_string())
-            }) {
-                Ok(proto) => *slot = Some((proto, target)),
-                Err(e) => {
-                    tracing::debug!(error = %e, %url, "modal image encode failed");
-                    return;
-                }
+            });
+            if let Err(e) = &proto {
+                tracing::debug!(error = %e, %url, "modal image encode failed");
             }
+            *slot = Some((proto.ok(), target));
         }
-        if let Some((proto, _)) = slot.as_ref() {
-            frame.render_widget(Image::new(proto).allow_clipping(true), inner);
+        match slot.as_ref() {
+            Some((Some(proto), _)) => {
+                frame.render_widget(Image::new(proto).allow_clipping(true), inner);
+            }
+            _ => frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " this picture could not be drawn",
+                    self.theme.muted_style(),
+                ))),
+                inner,
+            ),
         }
         let hint = Line::from(Span::styled(" any key closes ", self.theme.muted_style()));
         frame.render_widget(
@@ -2627,6 +2866,257 @@ impl App {
         }
     }
 
+    /// Whether the menu, the help or a picture is open over the screen.
+    fn is_overlaid(&self) -> bool {
+        self.menu.is_some() || self.help.is_some() || self.image_modal.is_some()
+    }
+
+    /// Whether going to another section would drop a draft waiting under this
+    /// screen (`Ctrl+F` from the editor, then an arrow). Says so, and the
+    /// caller stays put.
+    fn keeps_a_draft(&mut self) -> bool {
+        let waiting = self.back_stack.iter().any(Screen::holds_draft);
+        if waiting {
+            self.toast = Some(Toast::warning(
+                "you have a draft open underneath · esc goes back to it",
+            ));
+        }
+        waiting
+    }
+
+    /// The keys that work on every screen. Answers whether this was one.
+    fn handle_global_key(&mut self, key: event::KeyEvent) -> bool {
+        // Esc closes the topics search box first, before its "back/menu" role.
+        if key.code == KeyCode::Esc {
+            if let Screen::Topics(s) = &mut self.screen {
+                if s.clear_filter() {
+                    return true;
+                }
+            }
+            // An open flag-reason prompt owns Esc, so cancelling a report can't
+            // also pop the screen out from under the reader.
+            if let Screen::Feed(s) = &mut self.screen {
+                if s.cancel_flag_prompt() {
+                    return true;
+                }
+            }
+            if let Screen::TopicFeed(s) = &mut self.screen {
+                if s.cancel_flag_prompt() {
+                    return true;
+                }
+            }
+            if let Screen::PostDetail(s) = &mut self.screen {
+                if s.cancel_flag_prompt() {
+                    return true;
+                }
+            }
+            if let Screen::Cmail(s) = &mut self.screen {
+                if let Some(intent) = s.handle_escape() {
+                    match intent {
+                        CmailIntent::BackToConversations => {
+                            self.leave_cmail_conversation();
+                            self.spawn_cmail_conversations();
+                        }
+                        // Unfocusing the composer withdraws the flag now rather
+                        // than leaving it to age out on the other screen.
+                        CmailIntent::TypingIdle { conversation_id } => {
+                            self.clear_cmail_typing_for(&conversation_id);
+                        }
+                        _ => {}
+                    }
+                    return true;
+                }
+            }
+            // A sub-mode of Programs (source view, publish form, save prompt,
+            // delete confirm) owns Esc: closing one must not also leave the
+            // section, which is what the root-level "Esc opens the menu" below
+            // would otherwise do.
+            if let Screen::Programs(s) = &mut self.screen {
+                if s.handle_escape() {
+                    return true;
+                }
+            }
+            if let Screen::Circ(s) = &mut self.screen {
+                // Read the room before `handle_escape` unwinds it, so leaving
+                // still knows which room's presence to withdraw.
+                let open_room = s.open_room_id().map(str::to_string);
+                if let Some(intent) = s.handle_escape() {
+                    if matches!(intent, CircIntent::BackToRooms) {
+                        self.leave_circ_presence(open_room);
+                        // Leaving the room, not the tab, so its tasks stop and
+                        // the parked slot is cleared: nothing is left to resume.
+                        self.drop_parked_circ();
+                        // Reached by a notification deep link rather than
+                        // through the tab bar, so going "back" means the screen
+                        // the reader actually came from, not the room list they
+                        // never saw.
+                        if let Some(origin) = self.circ_return_to.take() {
+                            self.goto_root(origin);
+                            return true;
+                        }
+                        self.spawn_circ_rooms();
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // Esc is the reflexive "back": pop to the previous screen when there is
+        // one; on a top-level section (nothing to pop) it opens the overlay menu.
+        if key.code == KeyCode::Esc {
+            if self.back_stack.is_empty() {
+                let authenticated = !self.screen.is_login();
+                self.menu = Some(MenuOverlay::build(
+                    authenticated,
+                    false,
+                    self.theme_kind.name(),
+                    self.update_available.as_ref().map(|r| r.version.as_str()),
+                ));
+            } else {
+                self.pop_screen();
+            }
+            return true;
+        }
+
+        // Backspace mirrors Esc's "back" globally (so the help overlay can
+        // advertise it honestly), but only where there's somewhere to return to.
+        // It's also a text-delete key, so defer to the focused field on input
+        // screens, and it has no menu role at the top level.
+        if key.code == KeyCode::Backspace
+            && !self.screen.accepts_text_input()
+            && !self.back_stack.is_empty()
+        {
+            self.pop_screen();
+            return true;
+        }
+
+        // `?` opens the help overlay, except where a screen captures text input.
+        if key.code == KeyCode::Char('?') && !self.screen.accepts_text_input() {
+            self.help = Some(HelpOverlay::new());
+            return true;
+        }
+
+        // Ctrl+G asks for a fresh verification mail, but only once the server
+        // has actually refused us for an unverified address (v0.8.4 § Access,
+        // § Resend Verification Email). Armed that narrowly, it can't shadow a
+        // screen binding for anyone whose account is fine.
+        if self.email_unverified
+            && key.code == KeyCode::Char('g')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            // 1/min, 5/hour (§ Resend Verification Email): a press the limiter
+            // would hold must not send itself later, logged out or not.
+            if !self.refuse_if_rate_limited(EndpointKey::AuthResendVerification, "resending") {
+                self.spawn_resend_verification();
+            }
+            return true;
+        }
+
+        // Section nav: ←/→ cycle, on screens that don't capture text. The `1`-`0`
+        // jump keys are gone — an eleventh section (Programs) left the digits a
+        // key short, and a partial set would have been worse than none. Digits
+        // now reach the screen underneath like any other character. Tab is
+        // deliberately NOT a section key either: it switches sub-tabs within a
+        // screen (profile tabs, guild tabs, settings fields).
+        if !self.screen.accepts_text_input() {
+            match key.code {
+                KeyCode::Right | KeyCode::Left if self.keeps_a_draft() => return true,
+                KeyCode::Right => {
+                    let next = self.current_root.unwrap_or(RootKind::Feed).next();
+                    self.goto_root(next);
+                    return true;
+                }
+                KeyCode::Left => {
+                    let prev = self.current_root.unwrap_or(RootKind::Feed).prev();
+                    self.goto_root(prev);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Shuffle toggle (`S`): global on any non-text screen, and unlike the
+        // other player keys it works while idle too — enabling shuffle with
+        // nothing playing starts a random jukebox track. Crossterm reports an
+        // uppercase letter with a SHIFT modifier (or none, terminal-dependent),
+        // so accept both.
+        if !self.screen.accepts_text_input()
+            && key.code == KeyCode::Char('S')
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+        {
+            self.toggle_shuffle();
+            return true;
+        }
+
+        // Image toggle (`i`): global on any non-text screen. Flips inline image
+        // rendering off/on and forces a full clear — both a personal preference
+        // and the recovery key when a terminal mis-reports its graphics support
+        // and an image post renders as a screenful of raw protocol bytes.
+        if !self.screen.accepts_text_input() && key.code == KeyCode::Char('i') {
+            self.toggle_images();
+            return true;
+        }
+
+        // Search (Ctrl+F): global once signed in (a Ctrl combo never types), opens
+        // the search overlay unless it's already the active screen.
+        if key.code == KeyCode::Char('f')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !matches!(self.screen, Screen::Search(_) | Screen::Login(_))
+        {
+            self.push_screen(Screen::Search(SearchScreen::new()));
+            return true;
+        }
+
+        // Jukebox player controls, active only while something is playing and no
+        // field is capturing text. `p` is left to the browse screens that bind it
+        // to play/switch a focused track; on every other screen it toggles pause.
+        // Allow no modifiers (so `Ctrl+d` Settings-save etc. still pass through)
+        // or a bare SHIFT — `<` / `>` arrive shifted, and shifted letters are
+        // distinct `Char` values, so the existing lowercase arms can't collide.
+        if self.now_playing.is_some()
+            && !self.screen.accepts_text_input()
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+        {
+            let on_browse_screen = matches!(
+                self.screen,
+                Screen::Feed(_)
+                    | Screen::PostDetail(_)
+                    | Screen::TopicFeed(_)
+                    | Screen::Bookmarks(_)
+            );
+            match key.code {
+                KeyCode::Char('s') => {
+                    self.player_stop();
+                    return true;
+                }
+                KeyCode::Char('[') => {
+                    self.player_volume(-5);
+                    return true;
+                }
+                KeyCode::Char(']') => {
+                    self.player_volume(5);
+                    return true;
+                }
+                // mpv's own playlist-navigation keys.
+                KeyCode::Char('<') => {
+                    self.player_prev();
+                    return true;
+                }
+                KeyCode::Char('>') => {
+                    self.player_next();
+                    return true;
+                }
+                KeyCode::Char('p') if !on_browse_screen => {
+                    self.player_toggle_pause();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        false
+    }
+
     async fn handle_terminal_event(&mut self, ev: Event) {
         // Bracketed paste (enabled in main) arrives as one atomic event. The
         // editor inserts it verbatim; single-line fields take it with newlines
@@ -2634,6 +3124,11 @@ impl App {
         // trigger Enter/submit. Handled before the key conversion below since a
         // Paste carries no KeyEvent.
         if let Event::Paste(data) = ev {
+            // Something is open over the screen: a paste must not go into a
+            // field the reader cannot see.
+            if self.is_overlaid() {
+                return;
+            }
             match &mut self.screen {
                 Screen::Editor(s) => s.paste(&data),
                 Screen::Login(s) => s.paste_into_focused(&data),
@@ -2673,6 +3168,10 @@ impl App {
             // is enabled in main; motion tracking is not, so the mouse doesn't
             // flood events when moved.
             Event::Mouse(m) => match m.kind {
+                event::MouseEventKind::ScrollDown if self.is_overlaid() => {
+                    synthetic_key(KeyCode::Down)
+                }
+                event::MouseEventKind::ScrollUp if self.is_overlaid() => synthetic_key(KeyCode::Up),
                 event::MouseEventKind::ScrollDown => {
                     // Symmetry with ScrollUp: `down` leaves select mode at the
                     // tail, and a wheel notch should not do that either.
@@ -2794,231 +3293,11 @@ impl App {
         // global interceptors, since a key they swallow is activity too.
         self.note_circ_activity();
 
-        // Esc closes the topics search box first, before its "back/menu" role.
-        if key.code == KeyCode::Esc {
-            if let Screen::Topics(s) = &mut self.screen {
-                if s.clear_filter() {
-                    return;
-                }
-            }
-            // An open flag-reason prompt owns Esc, so cancelling a report can't
-            // also pop the screen out from under the reader.
-            if let Screen::Feed(s) = &mut self.screen {
-                if s.cancel_flag_prompt() {
-                    return;
-                }
-            }
-            if let Screen::TopicFeed(s) = &mut self.screen {
-                if s.cancel_flag_prompt() {
-                    return;
-                }
-            }
-            if let Screen::PostDetail(s) = &mut self.screen {
-                if s.cancel_flag_prompt() {
-                    return;
-                }
-            }
-            if let Screen::Cmail(s) = &mut self.screen {
-                if let Some(intent) = s.handle_escape() {
-                    match intent {
-                        CmailIntent::BackToConversations => {
-                            self.leave_cmail_conversation();
-                            self.spawn_cmail_conversations();
-                        }
-                        // Unfocusing the composer withdraws the flag now rather
-                        // than leaving it to age out on the other screen.
-                        CmailIntent::TypingIdle { conversation_id } => {
-                            self.clear_cmail_typing_for(&conversation_id);
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-            }
-            // A sub-mode of Programs (source view, publish form, save prompt,
-            // delete confirm) owns Esc: closing one must not also leave the
-            // section, which is what the root-level "Esc opens the menu" below
-            // would otherwise do.
-            if let Screen::Programs(s) = &mut self.screen {
-                if s.handle_escape() {
-                    return;
-                }
-            }
-            if let Screen::Circ(s) = &mut self.screen {
-                // Read the room before `handle_escape` unwinds it, so leaving
-                // still knows which room's presence to withdraw.
-                let open_room = s.open_room_id().map(str::to_string);
-                if let Some(intent) = s.handle_escape() {
-                    if matches!(intent, CircIntent::BackToRooms) {
-                        self.leave_circ_presence(open_room);
-                        // Leaving the room, not the tab, so its tasks stop and
-                        // the parked slot is cleared: nothing is left to resume.
-                        self.drop_parked_circ();
-                        // Reached by a notification deep link rather than
-                        // through the tab bar, so going "back" means the screen
-                        // the reader actually came from, not the room list they
-                        // never saw.
-                        if let Some(origin) = self.circ_return_to.take() {
-                            self.goto_root(origin);
-                            return;
-                        }
-                        self.spawn_circ_rooms();
-                    }
-                    return;
-                }
-            }
-        }
-
-        // Esc is the reflexive "back": pop to the previous screen when there is
-        // one; on a top-level section (nothing to pop) it opens the overlay menu.
-        if key.code == KeyCode::Esc {
-            if self.back_stack.is_empty() {
-                let authenticated = !self.screen.is_login();
-                self.menu = Some(MenuOverlay::build(
-                    authenticated,
-                    false,
-                    self.theme_kind.name(),
-                    self.update_available.as_ref().map(|r| r.version.as_str()),
-                ));
-            } else {
-                self.pop_screen();
-            }
+        // Before the shortcuts below: a confirmation waiting on the screen owns
+        // this key. Esc, `?` or an arrow used to leave it armed, and a `y` much
+        // later went through with it.
+        if !self.screen.awaits_confirmation() && self.handle_global_key(key) {
             return;
-        }
-
-        // Backspace mirrors Esc's "back" globally (so the help overlay can
-        // advertise it honestly), but only where there's somewhere to return to.
-        // It's also a text-delete key, so defer to the focused field on input
-        // screens, and it has no menu role at the top level.
-        if key.code == KeyCode::Backspace
-            && !self.screen.accepts_text_input()
-            && !self.back_stack.is_empty()
-        {
-            self.pop_screen();
-            return;
-        }
-
-        // `?` opens the help overlay, except where a screen captures text input.
-        if key.code == KeyCode::Char('?') && !self.screen.accepts_text_input() {
-            self.help = Some(HelpOverlay::new());
-            return;
-        }
-
-        // Ctrl+G asks for a fresh verification mail, but only once the server
-        // has actually refused us for an unverified address (v0.8.4 § Access,
-        // § Resend Verification Email). Armed that narrowly, it can't shadow a
-        // screen binding for anyone whose account is fine.
-        if self.email_unverified
-            && key.code == KeyCode::Char('g')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
-            // 1/min, 5/hour (§ Resend Verification Email): a press the limiter
-            // would hold must not send itself later, logged out or not.
-            if !self.refuse_if_rate_limited(EndpointKey::AuthResendVerification, "resending") {
-                self.spawn_resend_verification();
-            }
-            return;
-        }
-
-        // Section nav: ←/→ cycle, on screens that don't capture text. The `1`-`0`
-        // jump keys are gone — an eleventh section (Programs) left the digits a
-        // key short, and a partial set would have been worse than none. Digits
-        // now reach the screen underneath like any other character. Tab is
-        // deliberately NOT a section key either: it switches sub-tabs within a
-        // screen (profile tabs, guild tabs, settings fields).
-        if !self.screen.accepts_text_input() {
-            match key.code {
-                KeyCode::Right => {
-                    let next = self.current_root.unwrap_or(RootKind::Feed).next();
-                    self.goto_root(next);
-                    return;
-                }
-                KeyCode::Left => {
-                    let prev = self.current_root.unwrap_or(RootKind::Feed).prev();
-                    self.goto_root(prev);
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        // Shuffle toggle (`S`): global on any non-text screen, and unlike the
-        // other player keys it works while idle too — enabling shuffle with
-        // nothing playing starts a random jukebox track. Crossterm reports an
-        // uppercase letter with a SHIFT modifier (or none, terminal-dependent),
-        // so accept both.
-        if !self.screen.accepts_text_input()
-            && key.code == KeyCode::Char('S')
-            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
-        {
-            self.toggle_shuffle();
-            return;
-        }
-
-        // Image toggle (`i`): global on any non-text screen. Flips inline image
-        // rendering off/on and forces a full clear — both a personal preference
-        // and the recovery key when a terminal mis-reports its graphics support
-        // and an image post renders as a screenful of raw protocol bytes.
-        if !self.screen.accepts_text_input() && key.code == KeyCode::Char('i') {
-            self.toggle_images();
-            return;
-        }
-
-        // Search (Ctrl+F): global from anywhere (a Ctrl combo never types), opens
-        // the search overlay unless it's already the active screen.
-        if key.code == KeyCode::Char('f')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && !matches!(self.screen, Screen::Search(_))
-        {
-            self.push_screen(Screen::Search(SearchScreen::new()));
-            return;
-        }
-
-        // Jukebox player controls, active only while something is playing and no
-        // field is capturing text. `p` is left to the browse screens that bind it
-        // to play/switch a focused track; on every other screen it toggles pause.
-        // Allow no modifiers (so `Ctrl+d` Settings-save etc. still pass through)
-        // or a bare SHIFT — `<` / `>` arrive shifted, and shifted letters are
-        // distinct `Char` values, so the existing lowercase arms can't collide.
-        if self.now_playing.is_some()
-            && !self.screen.accepts_text_input()
-            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
-        {
-            let on_browse_screen = matches!(
-                self.screen,
-                Screen::Feed(_)
-                    | Screen::PostDetail(_)
-                    | Screen::TopicFeed(_)
-                    | Screen::Bookmarks(_)
-            );
-            match key.code {
-                KeyCode::Char('s') => {
-                    self.player_stop();
-                    return;
-                }
-                KeyCode::Char('[') => {
-                    self.player_volume(-5);
-                    return;
-                }
-                KeyCode::Char(']') => {
-                    self.player_volume(5);
-                    return;
-                }
-                // mpv's own playlist-navigation keys.
-                KeyCode::Char('<') => {
-                    self.player_prev();
-                    return;
-                }
-                KeyCode::Char('>') => {
-                    self.player_next();
-                    return;
-                }
-                KeyCode::Char('p') if !on_browse_screen => {
-                    self.player_toggle_pause();
-                    return;
-                }
-                _ => {}
-            }
         }
 
         // Phase 1: derive an Action with a mutable borrow on the active screen.
@@ -3088,7 +3367,9 @@ impl App {
                 before,
             } => self.spawn_cmail_messages(conversation_id, before),
             Action::CmailStart { username } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::CmailStart, "messaging")
+                {
                     return;
                 }
                 self.spawn_cmail_start(username);
@@ -3224,7 +3505,10 @@ impl App {
                 self.spawn_circ_flag_message(room_id, message_id, reason);
             }
             Action::CircMuteUser { room_id, username } => {
-                if self.block_write_if_offline() {
+                // Muting is a slash command, so it draws on the send budget.
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::CircSend, "muting")
+                {
                     return;
                 }
                 self.spawn_circ_mute_user(room_id, username);
@@ -3257,6 +3541,12 @@ impl App {
                 if self.block_write_if_offline() {
                     if let Screen::Programs(s) = &mut self.screen {
                         s.apply_published(Err("you're offline".into()));
+                    }
+                    return;
+                }
+                if self.refuse_if_rate_limited(EndpointKey::ProgramsPublish, "publishing") {
+                    if let Screen::Programs(s) = &mut self.screen {
+                        s.apply_published(Err("rate limited".into()));
                     }
                     return;
                 }
@@ -3314,13 +3604,13 @@ impl App {
                 self.spawn_topic_feed_initial(&slug);
                 // Opening a topic directly (e.g. from search) may precede ever
                 // visiting the topics list, so make sure prefs get loaded.
-                if !self.topic_prefs_loaded {
-                    self.topic_prefs_loaded = true;
-                    self.spawn_topic_prefs_load();
-                }
+                self.load_topic_prefs();
             }
             Action::ToggleTopicFollow { slug } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || !self.topic_prefs_ready()
+                    || self.refuse_if_rate_limited(EndpointKey::SettingsUpdate, "following")
+                {
                     return;
                 }
                 // Optimistic toggle; the marker flipping is the feedback. A failed
@@ -3330,14 +3620,14 @@ impl App {
                 } else {
                     self.topic_follows.push(slug);
                 }
-                self.push_topic_prefs();
-                self.spawn_save_topic_prefs(SettingsUpdate {
-                    followed_topics: Some(self.topic_follows.clone()),
-                    ..Default::default()
-                });
+                self.topic_prefs_unsaved.0 = true;
+                self.topic_prefs_toggled();
             }
             Action::ToggleTopicMute { slug } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || !self.topic_prefs_ready()
+                    || self.refuse_if_rate_limited(EndpointKey::SettingsUpdate, "muting")
+                {
                     return;
                 }
                 if self.topic_mutes.contains(&slug) {
@@ -3345,11 +3635,8 @@ impl App {
                 } else {
                     self.topic_mutes.push(slug);
                 }
-                self.push_topic_prefs();
-                self.spawn_save_topic_prefs(SettingsUpdate {
-                    muted_topics: Some(self.topic_mutes.clone()),
-                    ..Default::default()
-                });
+                self.topic_prefs_unsaved.1 = true;
+                self.topic_prefs_toggled();
             }
             Action::TopicFeedRefresh { slug } => self.spawn_topic_feed_initial(&slug),
             Action::TopicFeedMore { slug, cursor } => self.spawn_topic_feed_more(&slug, cursor),
@@ -3475,7 +3762,7 @@ impl App {
                     if let Screen::Profile(s) = &mut self.screen {
                         s.loading_user = true;
                     }
-                    self.spawn_profile_tab_fetch(ProfileTab::Info, username, None, None, target);
+                    self.spawn_profile_user(username);
                     return;
                 }
                 self.spawn_profile_tab_fetch(tab, username, user_id, None, target);
@@ -3507,6 +3794,9 @@ impl App {
                 self.spawn_profile_user(username);
             }
             Action::OpenEditProfile => {
+                if self.reopen_unsent(|s| matches!(s, Screen::EditProfile(_))) {
+                    return;
+                }
                 if let Screen::Profile(s) = &self.screen {
                     if let Some(u) = &s.user {
                         let screen = EditProfileScreen::from_user(u);
@@ -3516,13 +3806,16 @@ impl App {
             }
             Action::SubmitEditProfile { update } => {
                 if self.refuse_if_rate_limited(EndpointKey::UsersUpdateMe, "saving") {
-                    self.handle_bg_event(BgEvent::ProfileUpdated(Err("rate limited".to_string())));
+                    self.screen.finish_form(Err("rate limited".to_string()));
                     return;
                 }
-                self.spawn_update_own_profile(*update);
+                let form = self.screen.form().map(|(id, _)| id);
+                self.spawn_update_own_profile(*update, form);
             }
             Action::PinPost { post_id, pin } => {
-                if self.block_write_if_offline() {
+                if self.block_write_if_offline()
+                    || self.refuse_if_rate_limited(EndpointKey::UsersUpdateMe, "pinning")
+                {
                     return;
                 }
                 // Optimistic: flip the marker now (the ★/📌 is the feedback). A
@@ -3532,34 +3825,21 @@ impl App {
                         u.pinned_post_id = pin.then(|| post_id.clone());
                     }
                 }
-                self.spawn_update_own_profile(ProfileUpdate {
+                let update = ProfileUpdate {
                     pinned_post_id: if pin {
                         cs_api::Patch::Set(post_id)
                     } else {
                         cs_api::Patch::Clear
                     },
                     ..Default::default()
-                });
+                };
+                self.spawn_update_own_profile(update, None);
             }
             Action::StartComposeEntry => {
                 self.start_compose(ComposeKind::NewEntry, String::new())
                     .await;
             }
-            Action::CopyText { text } => {
-                // OSC 52 has no reply, so a terminal that ignores it looks
-                // exactly like one that acted. The toast says what we did, not
-                // what the terminal did with it.
-                match super::clipboard::copy(&text) {
-                    Ok(true) => self.toast = Some(Toast::confirmation("copied")),
-                    Ok(false) => {
-                        self.toast = Some(Toast::warning("too long to copy"));
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, "clipboard write failed");
-                        self.toast = Some(Toast::warning("couldn't copy"));
-                    }
-                }
-            }
+            Action::CopyText { text } => self.copy_text(&text),
             Action::OpenUrl { url } => {
                 // A picture we can already draw opens here rather than in a
                 // browser: the reader asked to see it, and we are a client that
@@ -3691,8 +3971,9 @@ impl App {
             }
             Action::PokeUser { username } => self.poke_user(username),
             Action::ComposeSubmit => {
-                self.warn_if_compose_throttled();
-                self.spawn_compose_submit();
+                if !self.refuse_throttled_compose() {
+                    self.spawn_compose_submit();
+                }
             }
             Action::ComposeReEdit => self.re_edit_compose().await,
             Action::EditorSave => self.editor_save(),
@@ -3847,17 +4128,17 @@ impl App {
                 if let Ok((entries, _)) = &result {
                     self.shuffle_pool.harvest(entries);
                 }
-                if let Screen::Feed(s) = &mut self.screen {
+                if let Some(s) = held!(self, Feed) {
                     s.apply_initial(result);
                 }
                 // New entries may carry pictures we have not asked for yet.
                 self.ensure_feed_images_fetched();
             }
-            BgEvent::FeedMore(result) => {
+            BgEvent::FeedMore { after, result } => {
                 if let Ok((entries, _)) = &result {
                     self.shuffle_pool.harvest(entries);
                 }
-                if let Screen::Feed(s) = &mut self.screen {
+                if let Some(s) = held!(self, Feed, s if s.list.next_cursor == after) {
                     s.apply_more(result);
                 }
                 // New entries may carry pictures we have not asked for yet.
@@ -3910,7 +4191,7 @@ impl App {
                     return;
                 }
                 let mut next = None;
-                if let Screen::Notifications(s) = &mut self.screen {
+                if let Some(s) = held!(self, Notifications) {
                     next = s.apply_initial(result);
                 }
                 self.chase_notifications_page(next);
@@ -3923,7 +4204,7 @@ impl App {
                     return;
                 }
                 let mut next = None;
-                if let Screen::Notifications(s) = &mut self.screen {
+                if let Some(s) = held!(self, Notifications) {
                     next = s.apply_more(result);
                 }
                 self.chase_notifications_page(next);
@@ -3932,7 +4213,7 @@ impl App {
                 if let Ok(conversations) = &result {
                     self.cmail_unread_count = conversations.iter().map(|c| c.unread_count).sum();
                 }
-                if let Screen::Cmail(s) = &mut self.screen {
+                if let Some(s) = self.cmail_mut() {
                     s.apply_conversations(result);
                 }
             }
@@ -3942,14 +4223,14 @@ impl App {
                 result,
             } => {
                 let ok = result.is_ok();
-                if let Screen::Cmail(s) = &mut self.screen {
+                if let Some(s) = self.cmail_mut() {
                     s.apply_messages(&conversation_id, initial, result);
                 }
                 // Only mark read (and refresh the badge) when the thread is first
                 // opened / refreshed — not on every scroll-back page, which would
                 // needlessly burn the mark-read and list rate limits.
                 if ok && initial {
-                    self.spawn_cmail_mark_read(conversation_id);
+                    self.cmail_seen(conversation_id);
                 }
                 // New history can carry pictures we have not asked for yet.
                 self.ensure_cmail_images_fetched();
@@ -3962,14 +4243,17 @@ impl App {
                 // Drop events from a superseded stream (the user has since opened a
                 // different conversation or left C-Mail).
                 if epoch == self.cmail_stream_epoch.load(Ordering::SeqCst) {
-                    let incoming = match &mut self.screen {
-                        Screen::Cmail(s) => s.apply_live_updates(&conversation_id, updates),
-                        _ => false,
-                    };
+                    let incoming = self
+                        .cmail_mut()
+                        .is_some_and(|s| s.apply_live_updates(&conversation_id, updates));
                     // The reader is looking at the thread, so what just arrived
-                    // is read; otherwise the badge counts mail on screen.
-                    if incoming && !self.cmail_read_due {
-                        self.cmail_read_due = true;
+                    // is read; otherwise the badge counts mail on screen. Under
+                    // another screen it is not seen yet: `pop_screen` marks it
+                    // when the reader comes back.
+                    if incoming && !matches!(self.screen, Screen::Cmail(_)) {
+                        self.cmail_arrived_covered = Some(conversation_id);
+                    } else if incoming && self.cmail_read_due != Some(epoch) {
+                        self.cmail_read_due = Some(epoch);
                         let tx = self.bg_tx.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(CMAIL_READ_DEBOUNCE).await;
@@ -3979,18 +4263,25 @@ impl App {
                             });
                         });
                     }
+                    // A picture can arrive live too.
+                    self.ensure_cmail_images_fetched();
                 }
             }
             BgEvent::CmailReadDue {
                 conversation_id,
                 epoch,
             } => {
-                self.cmail_read_due = false;
+                // Only this thread's own timer: one left over from the thread
+                // opened before must not cancel the current one's.
+                if self.cmail_read_due == Some(epoch) {
+                    self.cmail_read_due = None;
+                }
                 let still_open = epoch == self.cmail_stream_epoch.load(Ordering::SeqCst)
-                    && matches!(&self.screen, Screen::Cmail(s)
-                        if s.open_conversation_id() == Some(conversation_id.as_str()));
+                    && self.cmail_mut().is_some_and(|s| {
+                        s.open_conversation_id() == Some(conversation_id.as_str())
+                    });
                 if still_open {
-                    self.spawn_cmail_mark_read(conversation_id);
+                    self.cmail_seen(conversation_id);
                 }
             }
             BgEvent::CmailTypingLive {
@@ -3999,7 +4290,7 @@ impl App {
                 updates,
             } => {
                 if epoch == self.cmail_stream_epoch.load(Ordering::SeqCst) {
-                    if let Screen::Cmail(s) = &mut self.screen {
+                    if let Some(s) = self.cmail_mut() {
                         s.apply_typing_presence(&conversation_id, updates);
                     }
                 }
@@ -4010,7 +4301,7 @@ impl App {
                 status,
             } => {
                 if epoch == self.cmail_stream_epoch.load(Ordering::SeqCst) {
-                    if let Screen::Cmail(s) = &mut self.screen {
+                    if let Some(s) = self.cmail_mut() {
                         s.apply_typing_status(&conversation_id, &status);
                     }
                 }
@@ -4023,7 +4314,7 @@ impl App {
                     // The spec is explicit that the cadence and the staleness
                     // window are read off the response, not hard-coded.
                     self.typing.heartbeat = Some(response.heartbeat());
-                    if let Screen::Cmail(s) = &mut self.screen {
+                    if let Some(s) = self.cmail_mut() {
                         s.set_typing_stale_after(&conversation_id, response.stale_after());
                     }
                 }
@@ -4036,12 +4327,13 @@ impl App {
                     }
                 }
             },
-            BgEvent::CmailStarted(result) => {
-                let opened = if let Screen::Cmail(s) = &mut self.screen {
-                    s.apply_started(result)
-                } else {
-                    None
-                };
+            BgEvent::CmailStarted { start, result } => {
+                let failed = result.as_ref().err().map(|msg| first_line(msg));
+                let waiting = held!(self, Cmail, s if s.awaiting_start == Some(start)).is_some();
+                let opened = held!(self, Cmail).and_then(|s| s.apply_started(start, result));
+                if let (Some(msg), false) = (failed, waiting) {
+                    self.warn_toast_unless_signalled(&format!("couldn't start a chat: {msg}"));
+                }
                 if let Some(conversation_id) = opened {
                     self.spawn_cmail_messages(conversation_id.clone(), None);
                     self.spawn_cmail_stream(conversation_id);
@@ -4052,20 +4344,22 @@ impl App {
                 content,
                 result,
             } => {
-                let reload = if let Screen::Cmail(s) = &mut self.screen {
-                    if let Ok(Some(reply)) = &result {
-                        s.show_notice(&conversation_id, reply);
+                let reload = self.cmail_mut().is_some_and(|s| match result {
+                    // `/help` posted nothing (§ Commands), so there is nothing
+                    // to reload, and a reload would wipe the reply.
+                    Ok(Some(reply)) => {
+                        s.finish_command(&conversation_id, &content);
+                        s.append_notice(&conversation_id, &reply);
+                        false
                     }
-                    s.finish_send(&conversation_id, &content, result.map(|_| ()))
-                } else {
-                    false
-                };
+                    other => s.finish_send(&conversation_id, &content, other.map(|_| ())),
+                });
                 if reload {
                     self.spawn_cmail_messages(conversation_id, None);
                 }
             }
             BgEvent::CircRooms(result) => {
-                if let Screen::Circ(s) = &mut self.screen {
+                if let Some(s) = held!(self, Circ) {
                     s.apply_rooms(result);
                 }
                 // A deep link may have been waiting on exactly this list.
@@ -4159,7 +4453,7 @@ impl App {
                 already_deleted,
             } => {
                 if result.is_ok() || already_deleted {
-                    if let Screen::Circ(s) = &mut self.screen {
+                    if let Some(s) = self.circ_mut() {
                         s.apply_deleted(&room_id, &message_id);
                     }
                 }
@@ -4175,7 +4469,7 @@ impl App {
                 already_deleted,
             } => {
                 if result.is_ok() || already_deleted {
-                    if let Screen::Cmail(s) = &mut self.screen {
+                    if let Some(s) = self.cmail_mut() {
                         s.mark_deleted(&conversation_id, &message_id);
                     }
                 }
@@ -4201,6 +4495,7 @@ impl App {
                 }
             }
             BgEvent::CircNickColors(on) => self.apply_nick_colors(on),
+            BgEvent::PublicByDefault(on) => self.public_by_default = on,
             BgEvent::CircSent {
                 room_id,
                 content,
@@ -4231,16 +4526,20 @@ impl App {
                 // `finish_send` is the ONLY thing that clears the optimistic
                 // outgoing row, so missing it while parked left a permanent
                 // "sending" ghost and could silently lose the message.
-                let reload = self
-                    .circ_mut()
-                    .is_some_and(|s| s.finish_send(&room_id, &content, result));
+                let reload = self.circ_mut().is_some_and(|s| {
+                    if posted_nothing {
+                        s.finish_command(&room_id, &content);
+                        return false;
+                    }
+                    s.finish_send(&room_id, &content, result)
+                });
                 // A mute command typed straight into the composer changes the
                 // stored list just as the `m` key does, and nothing is filtered
                 // server-side, so the view only follows if we re-read it.
                 if is_mute_command(&content) {
                     self.spawn_circ_muted_users(room_id.clone());
                 }
-                if reload && !posted_nothing {
+                if reload {
                     self.spawn_circ_messages(room_id, None);
                 }
             }
@@ -4248,14 +4547,14 @@ impl App {
                 if result.is_ok() {
                     self.offline = false;
                 }
-                if let Screen::Search(s) = &mut self.screen {
+                if let Some(s) = held!(self, Search) {
                     s.apply_results(result);
                     let to_check = s.posts_to_check();
                     self.spawn_search_post_checks(to_check);
                 }
             }
             BgEvent::SearchPostChecked { post_id, check } => {
-                if let Screen::Search(s) = &mut self.screen {
+                if let Some(s) = held!(self, Search) {
                     s.apply_post_check(post_id, check);
                 }
             }
@@ -4276,7 +4575,7 @@ impl App {
                 }
                 let mut chase = None;
                 let mut query = None;
-                if let Screen::Programs(s) = &mut self.screen {
+                if let Some(s) = held!(self, Programs) {
                     chase = if more {
                         s.apply_more(result)
                     } else {
@@ -4295,7 +4594,7 @@ impl App {
                 if result.is_ok() {
                     self.offline = false;
                 }
-                if let Screen::Programs(s) = &mut self.screen {
+                if let Some(s) = held!(self, Programs) {
                     s.apply_source(&program_id, result);
                 }
             }
@@ -4312,7 +4611,7 @@ impl App {
                     Err(msg) => Toast::warning(msg.clone()),
                 };
                 let mut refresh = None;
-                if let Screen::Programs(s) = &mut self.screen {
+                if let Some(s) = held!(self, Programs) {
                     if s.apply_published(result).is_some() {
                         refresh = Some(s.query());
                     }
@@ -4329,7 +4628,7 @@ impl App {
                     Err(msg) => Toast::warning(msg.clone()),
                 };
                 let mut refresh = None;
-                if let Screen::Programs(s) = &mut self.screen {
+                if let Some(s) = held!(self, Programs) {
                     match &result {
                         Ok(_) => refresh = Some(s.query()),
                         // The confirm step set the list loading in advance;
@@ -4382,7 +4681,7 @@ impl App {
             }
             BgEvent::NotificationMarkFailed { notification_id } => {
                 // Undo the optimistic mark so the UI matches the server.
-                if let Screen::Notifications(s) = &mut self.screen {
+                if let Some(s) = held!(self, Notifications) {
                     s.unmark_local(&notification_id);
                 }
                 // The mirror of the optimistic mark, which left a capped figure
@@ -4395,19 +4694,19 @@ impl App {
             BgEvent::AllNotificationsMarkFailed => {
                 // We can't reconstruct which were unread, so resync from server.
                 self.warn_toast_unless_signalled("couldn't mark all as read");
-                if matches!(self.screen, Screen::Notifications(_)) {
+                if held!(self, Notifications).is_some() {
                     let (filter, types) = self.notification_query();
                     self.spawn_notifications_initial(filter, types);
                 }
                 self.spawn_unread_count_once();
             }
             BgEvent::BookmarksInitial(result) => {
-                if let Screen::Bookmarks(s) = &mut self.screen {
+                if let Some(s) = held!(self, Bookmarks) {
                     s.apply_initial(result);
                 }
             }
-            BgEvent::BookmarksMore(result) => {
-                if let Screen::Bookmarks(s) = &mut self.screen {
+            BgEvent::BookmarksMore { after, result } => {
+                if let Some(s) = held!(self, Bookmarks, s if s.list.next_cursor == after) {
                     s.apply_more(result);
                 }
             }
@@ -4418,7 +4717,7 @@ impl App {
                 // The optimistic removal didn't take; resync the list from server
                 // (we discarded the removed item, so we can't re-insert it).
                 self.warn_toast_unless_signalled("couldn't remove bookmark");
-                if matches!(self.screen, Screen::Bookmarks(_)) {
+                if held!(self, Bookmarks).is_some() {
                     self.spawn_bookmarks_initial();
                 }
             }
@@ -4432,10 +4731,8 @@ impl App {
                 // Passive fetch on open: update the indicator on success, stay
                 // quiet on failure (no toast — the key still works).
                 if let Ok(watching) = result {
-                    if let Screen::PostDetail(s) = &mut self.screen {
-                        if s.entry.post_id == post_id {
-                            s.set_watching(watching);
-                        }
+                    if let Some(s) = self.post_detail_mut(&post_id) {
+                        s.set_watching(watching);
                     }
                 }
             }
@@ -4490,10 +4787,8 @@ impl App {
             }
             BgEvent::WatchToggled { post_id, result } => match result {
                 Ok(watching) => {
-                    if let Screen::PostDetail(s) = &mut self.screen {
-                        if s.entry.post_id == post_id {
-                            s.set_watching(watching);
-                        }
+                    if let Some(s) = self.post_detail_mut(&post_id) {
+                        s.set_watching(watching);
                     }
                     self.toast = Some(Toast::confirmation(if watching {
                         "watching thread"
@@ -4508,7 +4803,7 @@ impl App {
                         "watch failed: {}",
                         first_line(&msg)
                     ));
-                    if matches!(&self.screen, Screen::PostDetail(s) if s.entry.post_id == post_id) {
+                    if self.post_detail_mut(&post_id).is_some() {
                         self.spawn_watch_status(&post_id);
                     }
                 }
@@ -4628,7 +4923,7 @@ impl App {
                     if complete {
                         self.topics_complete = true;
                     }
-                    if let Screen::Topics(s) = &mut self.screen {
+                    if let Some(s) = held!(self, Topics) {
                         s.set_topics(self.topics_cache.clone(), self.topics_complete);
                     }
                 }
@@ -4641,6 +4936,7 @@ impl App {
                     self.topic_follows = follows;
                     self.topic_mutes = mutes;
                     self.topic_prefs_loaded = true;
+                    self.topic_prefs_known = true;
                     self.push_topic_prefs();
                 }
                 Err(msg) => {
@@ -4650,55 +4946,69 @@ impl App {
                 }
             },
             BgEvent::TopicPrefsSaved(result) => {
-                if let Err(msg) = result {
-                    // The optimistic toggle didn't persist — resync from server.
-                    self.warn_toast_unless_signalled("couldn't update topic");
-                    tracing::warn!(error = %msg, "topic prefs save failed");
-                    self.spawn_topic_prefs_load();
+                self.topic_prefs_saving = false;
+                match result {
+                    Ok(()) => self.save_topic_prefs(),
+                    Err(msg) => {
+                        // The optimistic toggle didn't persist: resync from the
+                        // server, and take no more toggles until it answers.
+                        self.warn_toast_unless_signalled("couldn't update topic");
+                        tracing::warn!(error = %msg, "topic prefs save failed");
+                        self.topic_prefs_unsaved = (false, false);
+                        self.topic_prefs_known = false;
+                        self.topic_prefs_loaded = false;
+                        self.load_topic_prefs();
+                    }
                 }
             }
             BgEvent::TopicFeedInitial { slug, result } => {
                 if let Ok((entries, _)) = &result {
                     self.shuffle_pool.harvest(entries);
                 }
-                if let Screen::TopicFeed(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_initial(result);
-                    }
+                if let Some(s) = held!(self, TopicFeed, s if s.slug == slug) {
+                    s.apply_initial(result);
                 }
             }
-            BgEvent::TopicFeedMore { slug, result } => {
+            BgEvent::TopicFeedMore {
+                slug,
+                after,
+                result,
+            } => {
                 if let Ok((entries, _)) = &result {
                     self.shuffle_pool.harvest(entries);
                 }
-                if let Screen::TopicFeed(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_more(result);
-                    }
+                if let Some(s) =
+                    held!(self, TopicFeed, s if s.slug == slug && s.list.next_cursor == after)
+                {
+                    s.apply_more(result);
                 }
             }
             BgEvent::DetailRepliesInitial { post_id, result } => {
                 // Guard against a stale reply page landing on a different post
                 // (open A, pop, open B before A's replies arrive).
-                if let Screen::PostDetail(s) = &mut self.screen {
-                    if s.entry.post_id == post_id {
-                        s.apply_replies_initial(result);
-                    }
+                if let Some(s) = self.post_detail_mut(&post_id) {
+                    s.apply_replies_initial(result);
                 }
                 // The replies (and so their images) are now known — fetch them.
                 self.ensure_detail_images_fetched();
             }
-            BgEvent::DetailRepliesMore { post_id, result } => {
-                if let Screen::PostDetail(s) = &mut self.screen {
-                    if s.entry.post_id == post_id {
-                        s.apply_replies_more(result);
-                    }
+            BgEvent::DetailRepliesMore {
+                post_id,
+                after,
+                result,
+            } => {
+                if let Some(s) = held!(self, PostDetail, s if s.entry.post_id == post_id && s.next_replies_cursor == after)
+                {
+                    s.apply_replies_more(result);
                 }
                 self.ensure_detail_images_fetched();
             }
+            BgEvent::OpenPostDetail { nav, .. }
+                if nav != self.nav || self.screen.accepts_text_input() => {}
             BgEvent::OpenPostDetail {
                 result,
                 highlight_reply_id,
+                ..
             } => match result {
                 Ok(entry) => {
                     self.shuffle_pool.harvest(std::slice::from_ref(&entry));
@@ -4721,15 +5031,12 @@ impl App {
                 // The screen keeps its own copy so its status line can say how
                 // much is unread beyond the page on show, which is what a
                 // "mark all as read" that hit the 5,000 ceiling looks like.
-                if let Screen::Notifications(s) = &mut self.screen {
+                if let Some(s) = held!(self, Notifications) {
                     s.set_unread_count(n);
                 }
             }
             BgEvent::ProfileUser { target, result } => {
-                if let Screen::Profile(s) = &mut self.screen {
-                    if !s.shows(&target) {
-                        return;
-                    }
+                if let Some(s) = held!(self, Profile, s if s.shows(&target)) {
                     s.apply_user(result);
                     // If the user just loaded and we're on a non-Info tab, kick off its fetch.
                     if let Some(u) = s.user.clone() {
@@ -4744,86 +5051,68 @@ impl App {
             }
             BgEvent::ProfilePosts {
                 target,
-                more,
+                after,
                 result,
             } => {
                 if let Ok((entries, _)) = &result {
                     self.shuffle_pool.harvest(entries);
                 }
-                if let Screen::Profile(s) = &mut self.screen {
-                    if !s.shows(&target) {
-                        return;
-                    }
-                    if more {
-                        s.posts.apply_more(result);
-                    } else {
+                if let Some(s) = held!(self, Profile, s if s.shows(&target)) {
+                    if after.is_none() {
                         s.posts.apply_initial(result);
+                    } else if s.posts.next_cursor == after {
+                        s.posts.apply_more(result);
                     }
                 }
             }
             BgEvent::ProfileReplies {
                 target,
-                more,
+                after,
                 result,
             } => {
-                if let Screen::Profile(s) = &mut self.screen {
-                    if !s.shows(&target) {
-                        return;
-                    }
-                    if more {
-                        s.replies.apply_more(result);
-                    } else {
+                if let Some(s) = held!(self, Profile, s if s.shows(&target)) {
+                    if after.is_none() {
                         s.replies.apply_initial(result);
+                    } else if s.replies.next_cursor == after {
+                        s.replies.apply_more(result);
                     }
                 }
             }
             BgEvent::ProfileFollowers {
                 target,
-                more,
+                after,
                 result,
             } => {
-                if let Screen::Profile(s) = &mut self.screen {
-                    if !s.shows(&target) {
-                        return;
-                    }
-                    if more {
-                        s.followers.apply_more(result);
-                    } else {
+                if let Some(s) = held!(self, Profile, s if s.shows(&target)) {
+                    if after.is_none() {
                         s.followers.apply_initial(result);
+                    } else if s.followers.next_cursor == after {
+                        s.followers.apply_more(result);
                     }
                 }
             }
             BgEvent::ProfileFollowing {
                 target,
-                more,
+                after,
                 result,
             } => {
-                if let Screen::Profile(s) = &mut self.screen {
-                    if !s.shows(&target) {
-                        return;
-                    }
-                    if more {
-                        s.following.apply_more(result);
-                    } else {
+                if let Some(s) = held!(self, Profile, s if s.shows(&target)) {
+                    if after.is_none() {
                         s.following.apply_initial(result);
+                    } else if s.following.next_cursor == after {
+                        s.following.apply_more(result);
                     }
                 }
             }
             BgEvent::ProfileGuilds { target, result } => {
-                if let Screen::Profile(s) = &mut self.screen {
-                    if !s.shows(&target) {
-                        return;
-                    }
+                if let Some(s) = held!(self, Profile, s if s.shows(&target)) {
                     s.apply_guilds(result);
                 }
             }
             BgEvent::ProfileFollowToggled { target, result } => {
-                if let Screen::Profile(s) = &mut self.screen {
-                    // Only on the profile it was for: anywhere else it would
-                    // hand that person's follow id to whoever is on screen.
-                    if !s.shows(&target) {
-                        return;
-                    }
+                // Only on the profile it was for: anywhere else it would hand
+                // that person's follow id to whoever is on screen.
+                if let Some(s) = held!(self, Profile, s if s.shows(&target)) {
                     s.follow_action_pending = false;
                     match result {
                         Ok(new_follow_id) => {
@@ -4848,41 +5137,33 @@ impl App {
                     }
                 }
             }
-            BgEvent::ProfileUpdated(result) => match result {
-                Ok(u) => {
-                    if matches!(self.screen, Screen::EditProfile(_)) {
-                        self.pop_screen();
-                    }
-                    // Always the signed-in user's own record (an edit or a
-                    // pin), so it only ever replaces the own profile.
-                    if let Screen::Profile(p) = &mut self.screen {
-                        if !p.is_self {
-                            return;
-                        }
-                        p.user = Some(u);
-                        p.loading_user = false;
-                        p.user_error = None;
-                    }
-                }
-                Err(msg) => {
-                    if let Screen::EditProfile(s) = &mut self.screen {
-                        s.finish_submit(Err(msg));
-                    } else if matches!(self.screen, Screen::Profile(_)) {
-                        // A pin/unpin from the profile failed — warn and resync
+            BgEvent::ProfileUpdated { form, result } => {
+                let updated = match (form, result) {
+                    (Some(form), result) => self.settle_form(form, result),
+                    (None, Ok(user)) => Some(user),
+                    (None, Err(msg)) => {
+                        // A pin/unpin from the profile failed: warn, and resync
                         // the marker from the server.
                         tracing::warn!(error = %msg, "pin update failed");
                         self.warn_toast_unless_signalled("couldn't update pin");
-                        self.spawn_profile_user_me();
+                        if held!(self, Profile, p if p.is_self).is_some() {
+                            self.spawn_profile_user_me();
+                        }
+                        None
                     }
+                };
+                // Always the signed-in user's own record (an edit or a pin), so
+                // it only ever replaces the own profile.
+                if let (Some(user), Some(p)) = (updated, held!(self, Profile, p if p.is_self)) {
+                    p.user = Some(user);
+                    p.loading_user = false;
+                    p.user_error = None;
                 }
-            },
-            BgEvent::EntryCreated(result) => match result {
-                Ok((_post_id, slug)) => {
-                    if matches!(self.screen, Screen::Compose(_)) {
-                        self.pop_screen();
-                    }
-                    // If the underlying screen is the feed, refresh it.
-                    if matches!(self.screen, Screen::Feed(_)) {
+            }
+            BgEvent::EntryCreated { form, result } => {
+                let created = self.settle_form(form, result);
+                if let Some((_post_id, slug)) = created {
+                    if held!(self, Feed).is_some() {
                         self.spawn_feed_initial();
                     }
                     // Echo the stored slug so the user sees any collision suffix.
@@ -4891,63 +5172,57 @@ impl App {
                         None => Toast::confirmation("posted"),
                     });
                 }
-                Err(msg) => {
-                    if let Screen::Compose(s) = &mut self.screen {
-                        s.finish_submit(Err(msg));
-                    }
+            }
+            BgEvent::ReplyCreated {
+                form,
+                post_id,
+                result,
+            } => {
+                // Refresh the thread's replies, and the watch indicator with
+                // them: § Create Reply auto-watches the thread (unless
+                // `autoWatchOnReply` is off, which only the server knows), so
+                // `w` must not keep offering to watch what the reply just
+                // watched.
+                if self.settle_form(form, result).is_some()
+                    && self.post_detail_mut(&post_id).is_some()
+                {
+                    self.spawn_detail_replies_initial(&post_id);
+                    self.spawn_watch_status(&post_id);
                 }
-            },
-            BgEvent::ReplyCreated(result) => match result {
-                Ok(_new_reply_id) => {
-                    if matches!(self.screen, Screen::Compose(_)) {
+            }
+            BgEvent::EntryDeleted { post_id, result } => match result {
+                Ok(()) => {
+                    // The deleted post only, wherever it is: the reader may
+                    // have opened another meanwhile.
+                    if matches!(&self.screen, Screen::PostDetail(s) if s.entry.post_id == post_id) {
                         self.pop_screen();
                     }
-                    // If the underlying screen is a PostDetail, refresh replies,
-                    // and the watch indicator with them: § Create Reply
-                    // auto-watches the thread (unless `autoWatchOnReply` is
-                    // off, which only the server knows), so `w` must not keep
-                    // offering to watch what the reply just watched.
-                    if let Screen::PostDetail(d) = &self.screen {
-                        let post_id = d.entry.post_id.clone();
-                        self.spawn_detail_replies_initial(&post_id);
-                        self.spawn_watch_status(&post_id);
-                    }
-                }
-                Err(msg) => {
-                    if let Screen::Compose(s) = &mut self.screen {
-                        s.finish_submit(Err(msg));
-                    }
-                }
-            },
-            BgEvent::EntryDeleted(result) => match result {
-                Ok(_post_id) => {
-                    if matches!(self.screen, Screen::PostDetail(_)) {
-                        self.pop_screen();
-                    }
-                    if matches!(self.screen, Screen::Feed(_)) {
+                    self.back_stack.retain(
+                        |s| !matches!(s, Screen::PostDetail(s) if s.entry.post_id == post_id),
+                    );
+                    if held!(self, Feed).is_some() {
                         self.spawn_feed_initial();
                     }
                 }
                 Err(msg) => {
-                    if let Screen::PostDetail(s) = &mut self.screen {
+                    if let Some(s) = self.post_detail_mut(&post_id) {
                         s.error = Some(format!("delete failed: {msg}"));
+                    } else {
+                        self.warn_toast_unless_signalled(&format!(
+                            "delete failed: {}",
+                            first_line(&msg)
+                        ));
                     }
                 }
             },
-            BgEvent::EntryEdited { edit, result } => match result {
-                Ok(post_id) => {
-                    if matches!(self.screen, Screen::Compose(_)) {
-                        self.pop_screen();
-                    }
+            BgEvent::EntryEdited { form, edit, result } => {
+                if let Some(post_id) = self.settle_form(form, result) {
                     // The PATCH answers with an id, not the entry, so fold the
                     // patch in for an instant read and re-read for the truth
                     // (the same shape as the profile update path).
-                    let mut refetch = false;
-                    if let Screen::PostDetail(s) = &mut self.screen {
-                        if s.entry.post_id == post_id {
-                            refetch = s.apply_entry_edit(&edit);
-                        }
-                    }
+                    let refetch = self
+                        .post_detail_mut(&post_id)
+                        .is_some_and(|s| s.apply_entry_edit(&edit));
                     // A changed event can reopen attendance (a start moved
                     // into the future), so the count and `open` are re-read.
                     if refetch {
@@ -4960,41 +5235,25 @@ impl App {
                     self.spawn_entry_refresh(post_id);
                     self.toast = Some(Toast::confirmation("saved"));
                 }
-                Err(msg) => {
-                    if let Screen::Compose(s) = &mut self.screen {
-                        s.finish_submit(Err(msg));
-                    } else {
-                        self.warn_toast_unless_signalled(&first_line(&msg));
-                    }
-                }
-            },
-            BgEvent::ReplyEdited { content, result } => match result {
-                Ok(reply_id) => {
-                    if matches!(self.screen, Screen::Compose(_)) {
-                        self.pop_screen();
-                    }
-                    let applied = match &mut self.screen {
-                        Screen::PostDetail(s) => s.apply_reply_edit(&reply_id, content),
-                        _ => false,
-                    };
-                    if !applied {
-                        // The reply isn't on the page we're looking at (or we
-                        // left it), so re-read rather than show stale text.
-                        if let Screen::PostDetail(s) = &self.screen {
-                            let post_id = s.entry.post_id.clone();
-                            self.spawn_detail_replies_initial(&post_id);
-                        }
+            }
+            BgEvent::ReplyEdited {
+                form,
+                content,
+                result,
+            } => {
+                if let Some(reply_id) = self.settle_form(form, result) {
+                    let stale = held!(self, PostDetail).and_then(|s| {
+                        let shown = s.apply_reply_edit(&reply_id, content);
+                        (!shown).then(|| s.entry.post_id.clone())
+                    });
+                    // The reply isn't on the page we're looking at (or we left
+                    // it), so re-read rather than show stale text.
+                    if let Some(post_id) = stale {
+                        self.spawn_detail_replies_initial(&post_id);
                     }
                     self.toast = Some(Toast::confirmation("saved"));
                 }
-                Err(msg) => {
-                    if let Screen::Compose(s) = &mut self.screen {
-                        s.finish_submit(Err(msg));
-                    } else {
-                        self.warn_toast_unless_signalled(&first_line(&msg));
-                    }
-                }
-            },
+            }
             BgEvent::EntryRefreshed { post_id, result } => match result {
                 Ok(fresh) => self.apply_refreshed_entry(&post_id, fresh),
                 Err(msg) => {
@@ -5035,18 +5294,18 @@ impl App {
                 });
             }
             BgEvent::ViewerIdentity(user_id) => {
-                if let Screen::Circ(s) = &mut self.screen {
+                if let Some(s) = self.circ_mut() {
                     s.set_viewer_user_id(user_id.clone());
                 }
                 self.viewer_user_id = Some(user_id);
             }
             BgEvent::NotesInitial(result) => {
-                if let Screen::Journal(s) = &mut self.screen {
+                if let Some(s) = held!(self, Journal) {
                     s.apply_initial(result);
                 }
             }
-            BgEvent::NotesMore(result) => {
-                if let Screen::Journal(s) = &mut self.screen {
+            BgEvent::NotesMore { after, result } => {
+                if let Some(s) = held!(self, Journal, s if s.next_cursor == after) {
                     s.apply_more(result);
                 }
             }
@@ -5055,40 +5314,15 @@ impl App {
                 more,
                 result,
             } => {
-                if let Screen::Journal(s) = &mut self.screen {
+                if let Some(s) = held!(self, Journal) {
                     s.apply_revisions(note_id, result, more);
                 }
             }
-            BgEvent::NoteCreated(result) => match result {
-                Ok(_) => {
-                    if matches!(self.screen, Screen::Compose(_)) {
-                        self.pop_screen();
-                    }
-                    if matches!(self.screen, Screen::Journal(_)) {
-                        self.spawn_notes_initial();
-                    }
+            BgEvent::NoteSaved { form, result } => {
+                if self.settle_form(form, result).is_some() && held!(self, Journal).is_some() {
+                    self.spawn_notes_initial();
                 }
-                Err(msg) => {
-                    if let Screen::Compose(s) = &mut self.screen {
-                        s.finish_submit(Err(msg));
-                    }
-                }
-            },
-            BgEvent::NoteUpdated(result) => match result {
-                Ok(_) => {
-                    if matches!(self.screen, Screen::Compose(_)) {
-                        self.pop_screen();
-                    }
-                    if matches!(self.screen, Screen::Journal(_)) {
-                        self.spawn_notes_initial();
-                    }
-                }
-                Err(msg) => {
-                    if let Screen::Compose(s) = &mut self.screen {
-                        s.finish_submit(Err(msg));
-                    }
-                }
-            },
+            }
             BgEvent::NoteDeleted(Ok(())) => {
                 // Already removed optimistically; no further action.
             }
@@ -5101,12 +5335,17 @@ impl App {
                     "couldn't delete the note: {}",
                     first_line(&msg)
                 ));
-                if matches!(self.screen, Screen::Journal(_)) {
+                if held!(self, Journal).is_some() {
                     self.spawn_notes_initial();
                 }
             }
             BgEvent::SettingsLoaded(result) => {
-                if let Screen::Settings(s) = &mut self.screen {
+                // The save's own reply may leave the field out (see
+                // `SettingsSaved`), so this is where a new choice is certain.
+                if let Some(on) = result.as_ref().ok().and_then(|s| s.color_nicknames) {
+                    self.apply_nick_colors(on);
+                }
+                if let Some(s) = held!(self, Settings) {
                     s.apply_loaded(result);
                 }
             }
@@ -5125,68 +5364,68 @@ impl App {
                     // to its default, and the next toggle would be computed
                     // from the wrong value. The screen keeps what the reader
                     // set, and the settings are re-read (an unlimited GET).
-                    if let Screen::Settings(screen) = &mut self.screen {
+                    if let Some(screen) = held!(self, Settings) {
                         screen.finish_submit(Ok(()));
                         self.spawn_settings_load();
                     }
                 }
                 Err(msg) => {
-                    if let Screen::Settings(screen) = &mut self.screen {
+                    if let Some(screen) = held!(self, Settings) {
                         screen.finish_submit(Err(msg));
                     }
                 }
             },
             BgEvent::GuildsInitial(result) => {
-                if let Screen::Guilds(s) = &mut self.screen {
+                if let Some(s) = held!(self, Guilds) {
                     s.apply_initial(result);
                 }
             }
-            BgEvent::GuildsMore(result) => {
-                if let Screen::Guilds(s) = &mut self.screen {
+            BgEvent::GuildsMore { after, result } => {
+                if let Some(s) = held!(self, Guilds, s if s.list.next_cursor == after) {
                     s.apply_more(result);
                 }
             }
             BgEvent::GuildInfo { slug, result } => {
-                if let Screen::Guild(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_guild(result);
-                    }
+                if let Some(s) = held!(self, Guild, s if s.slug == slug) {
+                    s.apply_guild(result);
                 }
             }
             BgEvent::GuildThreadsInitial { slug, result } => {
-                if let Screen::Guild(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_threads_initial(result);
-                    }
+                if let Some(s) = held!(self, Guild, s if s.slug == slug) {
+                    s.apply_threads_initial(result);
                 }
             }
-            BgEvent::GuildThreadsMore { slug, result } => {
-                if let Screen::Guild(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_threads_more(result);
-                    }
+            BgEvent::GuildThreadsMore {
+                slug,
+                after,
+                result,
+            } => {
+                if let Some(s) =
+                    held!(self, Guild, s if s.slug == slug && s.threads_cursor == after)
+                {
+                    s.apply_threads_more(result);
                 }
             }
             BgEvent::GuildMembersInitial { slug, result } => {
-                if let Screen::Guild(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_members_initial(result);
-                    }
+                if let Some(s) = held!(self, Guild, s if s.slug == slug) {
+                    s.apply_members_initial(result);
                 }
             }
-            BgEvent::GuildMembersMore { slug, result } => {
-                if let Screen::Guild(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_members_more(result);
-                    }
+            BgEvent::GuildMembersMore {
+                slug,
+                after,
+                result,
+            } => {
+                if let Some(s) =
+                    held!(self, Guild, s if s.slug == slug && s.members_cursor == after)
+                {
+                    s.apply_members_more(result);
                 }
             }
             BgEvent::GuildJoined { slug, result } => {
                 let ok = result.is_ok();
-                if let Screen::Guild(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_joined(result);
-                    }
+                if let Some(s) = held!(self, Guild, s if s.slug == slug) {
+                    s.apply_joined(result);
                 }
                 // The screen patched its own copy so the prompts read right at
                 // once; this is what makes them right, since only the server
@@ -5197,10 +5436,8 @@ impl App {
             }
             BgEvent::GuildLeft { slug, result } => {
                 let ok = result.is_ok();
-                if let Screen::Guild(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_left(result);
-                    }
+                if let Some(s) = held!(self, Guild, s if s.slug == slug) {
+                    s.apply_left(result);
                 }
                 if ok {
                     self.spawn_own_guilds();
@@ -5208,10 +5445,8 @@ impl App {
             }
             BgEvent::GuildPromoted { slug, result } => {
                 let ok = result.is_ok();
-                if let Screen::Guild(s) = &mut self.screen {
-                    if s.slug == slug {
-                        s.apply_promoted(result);
-                    }
+                if let Some(s) = held!(self, Guild, s if s.slug == slug) {
+                    s.apply_promoted(result);
                 }
                 if ok {
                     self.spawn_own_guilds();
@@ -5225,84 +5460,88 @@ impl App {
                 // the list changes what the keys offer, and waiting for the next
                 // open would leave a stale prompt in front of the user who just
                 // caused the change.
-                if let Screen::Guild(s) = &mut self.screen {
+                if let Some(s) = held!(self, Guild) {
                     s.apply_own_guilds(result);
                 }
             }
-            BgEvent::GuildThreadCreated { slug, result } => match result {
-                Ok(_post_id) => {
-                    if matches!(self.screen, Screen::Compose(_)) {
-                        self.pop_screen();
-                    }
-                    // If we're back on the guild that got the thread, reload it.
-                    let on_guild = matches!(&self.screen, Screen::Guild(s) if s.slug == slug);
-                    if on_guild {
-                        if let Screen::Guild(s) = &mut self.screen {
-                            s.tab = GuildTab::Threads;
-                            s.loading = true;
-                        }
+            BgEvent::GuildThreadCreated { form, slug, result } => {
+                if self.settle_form(form, result).is_some() {
+                    // Reload the guild that got the thread, if it is open.
+                    if let Some(s) = held!(self, Guild, s if s.slug == slug) {
+                        s.show_threads_loading();
                         self.spawn_guild_tab_initial(&slug, GuildTab::Threads);
                     }
                 }
-                Err(msg) => {
-                    if let Screen::Compose(s) = &mut self.screen {
-                        s.finish_submit(Err(msg));
+            }
+            BgEvent::ImageFetched { owner, url, result } => {
+                self.images_in_flight
+                    .set(self.images_in_flight.get().saturating_sub(1));
+                self.apply_fetched_image(owner, url, result);
+                // Only a few go out at a time, so each that lands makes room
+                // for the next.
+                self.ensure_images_fetched();
+            }
+        }
+    }
+
+    fn apply_fetched_image(
+        &mut self,
+        owner: ImageOwner,
+        url: String,
+        result: Result<Vec<u8>, String>,
+    ) {
+        match result {
+            Ok(bytes) => {
+                // Cache on whichever screen asked; the render pass decodes
+                // and overlays once the gap is on screen. If the user
+                // navigated away the owner won't match and the bytes are
+                // simply dropped.
+                // cIRC first and through `circ_mut`, because a room can be
+                // parked or covered while its picture is still downloading.
+                // Dropping the bytes there was permanent: the URL is marked
+                // requested at hand-out and never offered again.
+                if let ImageOwner::CircRoom(room_id) = &owner {
+                    let room_id = room_id.clone();
+                    if let Some(s) = self.circ_mut() {
+                        if s.open_room_id() == Some(room_id.as_str()) {
+                            s.cache_image_bytes(url, bytes);
+                        }
                     }
+                    return;
                 }
-            },
-            BgEvent::ImageFetched { owner, url, result } => match result {
-                Ok(bytes) => {
-                    // Cache on whichever screen asked; the render pass decodes
-                    // and overlays once the gap is on screen. If the user
-                    // navigated away the owner won't match and the bytes are
-                    // simply dropped.
-                    // cIRC first and through `circ_mut`, because a room can be
-                    // parked or covered while its picture is still downloading.
-                    // Dropping the bytes there was permanent: the URL is marked
-                    // requested at hand-out and never offered again.
-                    if let ImageOwner::CircRoom(room_id) = &owner {
-                        let room_id = room_id.clone();
+                // Wherever the owning screen is, on top or under a pushed
+                // one: opening a post from the feed, or composing a reply
+                // over a post, used to drop these bytes for good, since the
+                // URL was already marked requested and is never offered
+                // again, leaving a blank band.
+                match self.image_owner_screen(&owner) {
+                    Some(Screen::PostDetail(s)) => s.cache_image_bytes(url, bytes),
+                    Some(Screen::Cmail(s)) => s.cache_image_bytes(url, bytes),
+                    Some(Screen::Feed(s)) => s.cache_image_bytes(url, bytes),
+                    _ => {}
+                }
+            }
+            Err(msg) => {
+                // Tell the screen, or the reserved band stays blank forever:
+                // the row count is held open for a picture that will never
+                // arrive, and the `[image]` chip is suppressed because one is
+                // nominally being drawn, so the reader gets an unexplained
+                // hole in the conversation.
+                tracing::debug!(error = msg, url = %url, "image fetch failed");
+                match &owner {
+                    ImageOwner::CircRoom(_) => {
                         if let Some(s) = self.circ_mut() {
-                            if s.open_room_id() == Some(room_id.as_str()) {
-                                s.cache_image_bytes(url, bytes);
-                            }
+                            s.note_image_failed(&url);
                         }
-                        return;
                     }
-                    // Wherever the owning screen is, on top or under a pushed
-                    // one: opening a post from the feed, or composing a reply
-                    // over a post, used to drop these bytes for good, since the
-                    // URL was already marked requested and is never offered
-                    // again, leaving a blank band.
-                    match self.image_owner_screen(&owner) {
-                        Some(Screen::PostDetail(s)) => s.cache_image_bytes(url, bytes),
-                        Some(Screen::Cmail(s)) => s.cache_image_bytes(url, bytes),
-                        Some(Screen::Feed(s)) => s.cache_image_bytes(url, bytes),
+                    _ => match self.image_owner_screen(&owner) {
+                        Some(Screen::Cmail(s)) => s.note_image_failed(&url),
+                        Some(Screen::Feed(s)) => s.note_image_failed(&url),
+                        Some(Screen::PostDetail(s)) => s.note_image_failed(&url),
                         _ => {}
-                    }
+                    },
                 }
-                Err(msg) => {
-                    // Tell the screen, or the reserved band stays blank forever:
-                    // the row count is held open for a picture that will never
-                    // arrive, and the `[image]` chip is suppressed because one is
-                    // nominally being drawn, so the reader gets an unexplained
-                    // hole in the conversation.
-                    tracing::debug!(error = msg, url = %url, "image fetch failed");
-                    match &owner {
-                        ImageOwner::CircRoom(_) => {
-                            if let Some(s) = self.circ_mut() {
-                                s.note_image_failed(&url);
-                            }
-                        }
-                        _ => match self.image_owner_screen(&owner) {
-                            Some(Screen::Cmail(s)) => s.note_image_failed(&url),
-                            Some(Screen::Feed(s)) => s.note_image_failed(&url),
-                            Some(Screen::PostDetail(s)) => s.note_image_failed(&url),
-                            _ => {}
-                        },
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -5324,25 +5563,106 @@ impl App {
 
     // Navigation helpers ------------------------------------------------------
 
-    /// The post-detail screen for `post_id`, whether it is on top or under
-    /// other screens on the back stack.
+    /// The post-detail screen for `post_id`, on top or under other screens.
     fn post_detail_mut(&mut self, post_id: &str) -> Option<&mut PostDetailScreen> {
-        std::iter::once(&mut self.screen)
-            .chain(self.back_stack.iter_mut().rev())
-            .find_map(|screen| match screen {
-                Screen::PostDetail(s) if s.entry.post_id == post_id => Some(s),
-                _ => None,
-            })
+        held!(self, PostDetail, s if s.entry.post_id == post_id)
+    }
+
+    /// Mark that the reader has gone somewhere, or asked to. A post still on
+    /// its way for an older mark is not opened.
+    fn next_nav(&mut self) -> u64 {
+        self.nav += 1;
+        self.nav
+    }
+
+    /// Keep a form that is left while it is being sent. See [`Self::unsent`].
+    fn keep_if_sending(&mut self, left: Screen) {
+        if left.form().is_some_and(|(_, sending)| sending) {
+            self.unsent.push(left);
+        }
+    }
+
+    /// Apply a submit's result to the form it came from, wherever that is by
+    /// now, and hand back what it created. Closing "the compose screen on top"
+    /// closed whichever draft had been opened since.
+    fn settle_form<T>(&mut self, form: u64, result: Result<T, String>) -> Option<T> {
+        let msg = match result {
+            Ok(created) => {
+                self.close_form(form);
+                return Some(created);
+            }
+            Err(msg) => msg,
+        };
+        let is_it = |s: &&mut Screen| s.form().is_some_and(|(id, _)| id == form);
+        if is_it(&&mut self.screen) {
+            self.screen.finish_form(Err(msg));
+            return None;
+        }
+        let held = self
+            .back_stack
+            .iter_mut()
+            .chain(&mut self.unsent)
+            .find(is_it);
+        let short = first_line(&msg);
+        self.toast = Some(Toast::warning(if held.is_some() {
+            format!("not sent: {short} · open it again to get your text back")
+        } else {
+            format!("not sent: {short}")
+        }));
+        if let Some(held) = held {
+            held.finish_form(Err(msg));
+        }
+        None
+    }
+
+    /// Close the form with this id, whether it is on top, covered or left.
+    fn close_form(&mut self, form: u64) {
+        let is_it = |s: &Screen| s.form().is_some_and(|(id, _)| id == form);
+        self.unsent.retain(|s| !is_it(s));
+        if is_it(&self.screen) {
+            self.screen.finish_form(Ok(()));
+            self.pop_screen();
+        }
+        self.back_stack.retain(|s| !is_it(s));
+    }
+
+    /// Open a form again that was left while being sent and then refused, in
+    /// place of a blank one.
+    fn reopen_unsent(&mut self, is_it: impl Fn(&Screen) -> bool) -> bool {
+        let Some(i) = self.unsent.iter().position(|s| s.holds_draft() && is_it(s)) else {
+            return false;
+        };
+        let form = self.unsent.remove(i);
+        self.push_screen(form);
+        self.toast = Some(Toast::confirmation("your unsent text is back"));
+        true
+    }
+
+    /// [`Self::reopen_unsent`] for a compose form about the same thing.
+    fn reopen_unsent_compose(&mut self, kind: &ComposeKind) -> bool {
+        self.reopen_unsent(|s| matches!(s, Screen::Compose(c) if c.kind.same_target(kind)))
     }
 
     fn push_screen(&mut self, new: Screen) {
+        self.next_nav();
         let prev = std::mem::replace(&mut self.screen, new);
         self.back_stack.push(prev);
     }
 
     fn pop_screen(&mut self) {
+        self.next_nav();
         if let Some(prev) = self.back_stack.pop() {
-            self.screen = prev;
+            let left = std::mem::replace(&mut self.screen, prev);
+            self.keep_if_sending(left);
+            if let Screen::Cmail(s) = &self.screen {
+                let arrived = self.cmail_arrived_covered.take();
+                if arrived.is_some() && arrived.as_deref() == s.open_conversation_id() {
+                    self.spawn_cmail_mark_read(arrived.unwrap_or_default());
+                }
+            }
+            // Only the screen on top fetches, so what it learned of while
+            // covered is still to be asked for.
+            self.ensure_images_fetched();
         }
         // Pop from the bottom of the stack (a root screen) is a no-op now;
         // the user picks Quit explicitly from the menu instead.
@@ -5355,6 +5675,10 @@ impl App {
         // Take our presence and typing flag down while the tokens still work.
         self.broadcast_teardown().await;
         self.client.clear_tokens().await;
+        // Nothing asked for by this account may reach the next one.
+        self.bg_tx.end_login();
+        self.stop_session_tasks();
+        self.images_in_flight.set(0);
         if let Err(e) = crate::session::Session::clear() {
             tracing::warn!(error = %e, "session clear failed");
         }
@@ -5372,11 +5696,19 @@ impl App {
         self.play_history.clear();
         self.play_history_pos = 0;
         self.back_stack.clear();
+        self.unsent.clear();
+        self.drafts = None;
+        self.next_nav();
         self.current_root = None;
+        // A room link followed by this account means nothing to the next.
+        self.circ_return_to = None;
+        self.pending_circ_room = None;
         // The whole figure, so the next account's first frame can't inherit a
         // capped "99+" badge from this one.
         self.unread_count = UnreadCount::default();
         self.cmail_unread_count = 0;
+        self.cmail_arrived_covered = None;
+        self.cmail_read_due = None;
         // Guild membership is per-account, so the next session re-reads it.
         self.own_guilds = None;
         // A fresh login re-primes the "new mail" baseline, so pre-existing unread
@@ -5401,6 +5733,10 @@ impl App {
         self.topic_follows.clear();
         self.topic_mutes.clear();
         self.topic_prefs_loaded = false;
+        self.topic_prefs_known = false;
+        self.public_by_default = false;
+        self.topic_prefs_saving = false;
+        self.topic_prefs_unsaved = (false, false);
         self.topic_prefs_epoch = self.topic_prefs_epoch.wrapping_add(1);
         let email = self.last_email.clone();
         self.screen = Screen::Login(LoginScreen::new(email));
@@ -5408,21 +5744,6 @@ impl App {
 
     // Published activity -------------------------------------------------------
 
-    /// The cIRC room the user is in right now, if any. The screen owns that
-    /// fact, so the presence driver asks it rather than keeping a second copy
-    /// that could drift (§ Announce Your Presence).
-    ///
-    /// The back stack counts: pushing search (or a profile) over an open room
-    /// doesn't take the user out of it, and the room's streams keep running, so
-    /// quitting from up there still has presence to withdraw.
-    /// The cIRC screen, on screen or parked.
-    ///
-    /// Background events have to reach the room even while the reader is
-    /// elsewhere, or a parked room would silently stop updating and the unread
-    /// Really let go of a cIRC room: stop its tasks and forget it.
-    ///
-    /// The counterpart to parking. Used when the reader leaves the room itself
-    /// rather than the tab, and on logout.
     /// Enter a room: leave the previous one, start its tasks, reset the badge.
     ///
     /// Shared by the room list's Enter key and by a notification deep link, so
@@ -5453,6 +5774,9 @@ impl App {
     /// that fails along the way (no such room, the list never loads) simply
     /// leaves the reader on the room list, which is a fair place to be.
     fn circ_deep_link(&mut self, room_slug: String) {
+        if self.keeps_a_draft() {
+            return;
+        }
         self.circ_return_to = self.current_root;
         // Armed *before* `goto_root`, because that now clears a stale origin
         // whenever cIRC is reached any other way, and would otherwise wipe the
@@ -5512,11 +5836,32 @@ impl App {
         self.enter_circ_room(slug);
     }
 
+    /// Really let go of a cIRC room: stop its tasks and forget it.
+    ///
+    /// The counterpart to parking. Used when the reader leaves the room itself
+    /// rather than the tab, and on logout.
     fn drop_parked_circ(&mut self) {
         self.parked_circ = None;
         self.live_circ_room = None;
         self.circ_unread = 0;
         self.circ_stream_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Mail in `conversation_id` has been shown: mark it read, or, while another
+    /// screen covers the thread, remember to when the reader is back on it.
+    fn cmail_seen(&mut self, conversation_id: String) {
+        if matches!(self.screen, Screen::Cmail(_)) {
+            self.spawn_cmail_mark_read(conversation_id);
+        } else {
+            self.cmail_arrived_covered = Some(conversation_id);
+        }
+    }
+
+    /// The C-Mail screen, on top or under a pushed one (the `Ctrl+E` editor, a
+    /// profile). C-Mail is never parked, so there is no third place to look,
+    /// unlike [`Self::circ_mut`].
+    fn cmail_mut(&mut self) -> Option<&mut CmailScreen> {
+        held!(self, Cmail)
     }
 
     /// The cIRC screen, on screen or parked.
@@ -5567,6 +5912,13 @@ impl App {
             .or(self.parked_circ.as_deref())
     }
 
+    /// The cIRC room the user is in right now, if any. The screen owns that
+    /// fact, so the presence driver asks it rather than keeping a second copy
+    /// that could drift (§ Announce Your Presence).
+    ///
+    /// The back stack counts: pushing search (or a profile) over an open room
+    /// doesn't take the user out of it, and the room's streams keep running, so
+    /// quitting from up there still has presence to withdraw.
     fn open_circ_room(&self) -> Option<String> {
         std::iter::once(&self.screen)
             .chain(self.back_stack.iter().rev())
@@ -5757,6 +6109,20 @@ impl App {
                 Screen::Profile(s) => {
                     s.apply_edited_entry(fresh.clone());
                 }
+                Screen::Bookmarks(s) => {
+                    for held in s.list.items.iter_mut().filter_map(|b| b.post.as_mut()) {
+                        if held.post_id == post_id {
+                            *held = fresh.clone();
+                        }
+                    }
+                }
+                Screen::Guild(s) => {
+                    for held in s.threads.iter_mut().map(|t| &mut t.entry) {
+                        if held.post_id == post_id {
+                            *held = fresh.clone();
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -5774,6 +6140,9 @@ impl App {
     /// confirm screen then diffs every field against the snapshot the kind
     /// carries so only what changed is sent.
     async fn start_entry_edit(&mut self, entry: &Entry) {
+        if self.reopen_unsent_compose(&ComposeKind::edit_entry(entry)) {
+            return;
+        }
         if Self::external_editor_set() {
             match self.run_editor(entry.content.clone()).await {
                 Ok(content) if !content.trim().is_empty() => {
@@ -5796,6 +6165,9 @@ impl App {
     /// Open the edit flow for an already-posted reply (§ Edit Reply), where
     /// content is the only editable field.
     async fn start_reply_edit(&mut self, reply: &Reply) {
+        if self.reopen_unsent_compose(&ComposeKind::edit_reply(reply)) {
+            return;
+        }
         if Self::external_editor_set() {
             match self.run_editor(reply.content.clone()).await {
                 Ok(content) if !content.trim().is_empty() => {
@@ -5856,6 +6228,7 @@ impl App {
                 if !self.offline {
                     self.offline = true;
                     self.offline_notify.notify_one();
+                    self.cmail_notify.notify_one();
                 }
             }
             ApiSignal::Online => {
@@ -5981,10 +6354,12 @@ impl App {
         true
     }
 
-    /// When a compose submit would block on the client-side write limiter, show
-    /// a visible countdown instead of letting `acquire` hang silently. The post
-    /// still sends once the window opens.
-    fn warn_if_compose_throttled(&mut self) {
+    /// When a compose submit would wait on the client-side write limiter, say
+    /// so. A short wait shows a countdown and the post goes out at the end of
+    /// it. A long one is refused, and the form keeps the text: it used to be
+    /// queued as well, so a post the reader was told to try again later, and
+    /// had given up on, went out by itself. Answers whether it refused.
+    fn refuse_throttled_compose(&mut self) -> bool {
         let (key, verb) = match &self.screen {
             Screen::Compose(s) => match &s.kind {
                 ComposeKind::NewEntry => (EndpointKey::EntriesCreate, "posting"),
@@ -5995,28 +6370,65 @@ impl App {
                 ComposeKind::EditEntry { .. } => (EndpointKey::EntriesEdit, "saving"),
                 ComposeKind::EditReply { .. } => (EndpointKey::RepliesEdit, "saving"),
             },
-            _ => return,
+            _ => return false,
         };
         let secs = self.client.time_until_writable(key).as_secs();
-        if secs == 0 {
-            return;
+        if secs > 90 {
+            self.screen.finish_form(Err(format!(
+                "rate limit reached, nothing was sent. try {verb} again later"
+            )));
+            return true;
         }
-        self.toast = Some(if secs <= 90 {
-            Toast::countdown(format!("rate limited — {verb} in"), secs)
-        } else {
-            Toast::warning(format!("rate limit reached — try {verb} again later"))
-        });
+        if secs > 0 {
+            self.toast = Some(Toast::countdown(format!("rate limited — {verb} in"), secs));
+        }
+        false
     }
 
     /// If a background call proved the session is dead, log out and surface the
     /// reason on the login screen. Runs in the async loop because `logout`
     /// awaits; the sync bg handler only sets `pending_logout`.
+    ///
+    /// The reader did not ask for this, so what they were writing is kept and
+    /// handed back when the same account signs in again.
     async fn apply_pending_logout(&mut self) {
-        if let Some(reason) = self.pending_logout.take() {
-            self.logout().await;
-            if let Screen::Login(s) = &mut self.screen {
-                s.error = Some(reason);
+        let Some(reason) = self.pending_logout.take() else {
+            return;
+        };
+        let mut open = std::mem::take(&mut self.back_stack);
+        open.push(std::mem::replace(
+            &mut self.screen,
+            Screen::Login(LoginScreen::new(String::new())),
+        ));
+        // cIRC is torn down by `logout`, which looks for it in the stack.
+        let (mut open, rest): (Vec<_>, Vec<_>) = open
+            .into_iter()
+            .partition(|s| matches!(s, Screen::Editor(_)) || s.form().is_some());
+        self.back_stack = rest;
+        let mut unsent = std::mem::take(&mut self.unsent);
+        for form in open.iter_mut().chain(&mut unsent) {
+            if form.form().is_some_and(|(_, sending)| sending) {
+                form.finish_form(Err(
+                    "you were signed out before the server answered. check whether it was sent"
+                        .to_string(),
+                ));
             }
+        }
+        self.logout().await;
+        let kept = !open.is_empty();
+        if kept || !unsent.is_empty() {
+            self.drafts = Some(Drafts {
+                email: self.last_email.clone(),
+                open,
+                unsent,
+            });
+        }
+        if let Screen::Login(s) = &mut self.screen {
+            s.error = Some(if kept {
+                format!("{reason} Your draft is kept.")
+            } else {
+                reason
+            });
         }
     }
 
@@ -6065,6 +6477,9 @@ impl App {
     }
 
     fn goto_root(&mut self, target: RootKind) {
+        if self.screen.form().is_some() {
+            self.pop_screen();
+        }
         // An open cIRC room is *parked*, not left: its streams, heartbeat and
         // unread count keep running while the reader is on another tab, and it
         // resumes as it was on return. Presence keeps being published, but
@@ -6124,7 +6539,10 @@ impl App {
         // streams a parked room needs. C-Mail still tears down, since its
         // conversation really is closed.
         self.cmail_stream_epoch.fetch_add(1, Ordering::SeqCst);
-        self.back_stack.clear();
+        self.next_nav();
+        for left in std::mem::take(&mut self.back_stack) {
+            self.keep_if_sending(left);
+        }
         self.current_root = Some(target);
         match target {
             RootKind::Feed => {
@@ -6202,10 +6620,7 @@ impl App {
                 s.set_topic_prefs(self.topic_follows.clone(), self.topic_mutes.clone());
                 self.screen = Screen::Topics(s);
                 // Lazily fetch follow/mute prefs the first time topics is opened.
-                if !self.topic_prefs_loaded {
-                    self.topic_prefs_loaded = true;
-                    self.spawn_topic_prefs_load();
-                }
+                self.load_topic_prefs();
             }
             RootKind::Profile => {
                 self.screen = Screen::Profile(ProfileScreen::new_own());
@@ -6267,18 +6682,19 @@ impl App {
                 .list_entries(cursor.as_deref(), None)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::FeedMore(result));
+            let _ = tx.send(BgEvent::FeedMore {
+                after: cursor,
+                result,
+            });
         });
     }
 
     /// The active read filter + type-bucket from the notifications screen
     /// (defaults when it isn't the current screen).
-    fn notification_query(&self) -> (NotificationsFilter, Vec<NotificationType>) {
-        if let Screen::Notifications(s) = &self.screen {
+    fn notification_query(&mut self) -> (NotificationsFilter, Vec<NotificationType>) {
+        held!(self, Notifications).map_or((NotificationsFilter::All, Vec::new()), |s| {
             (s.filter, s.selected_types())
-        } else {
-            (NotificationsFilter::All, Vec::new())
-        }
+        })
     }
 
     fn spawn_notifications_initial(
@@ -7032,11 +7448,15 @@ impl App {
         });
     }
 
-    fn spawn_cmail_start(&self, username: String) {
+    fn spawn_cmail_start(&mut self, username: String) {
         self.spawn_cmail_start_request(cs_api::CmailStartRequest::by_username(username));
     }
 
-    fn spawn_cmail_start_request(&self, request: cs_api::CmailStartRequest) {
+    fn spawn_cmail_start_request(&mut self, request: cs_api::CmailStartRequest) {
+        let start = super::compose::next_form_id();
+        if let Some(s) = held!(self, Cmail) {
+            s.awaiting_start = Some(start);
+        }
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
@@ -7044,7 +7464,7 @@ impl App {
                 .start_cmail_conversation(&request)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::CmailStarted(result));
+            let _ = tx.send(BgEvent::CmailStarted { start, result });
         });
     }
 
@@ -7053,6 +7473,9 @@ impl App {
     /// server-side, so it reuses an existing thread or creates one; the
     /// resulting `CmailStarted` opens it.
     fn open_cmail_with(&mut self, username: String, user_id: Option<String>) {
+        if self.keeps_a_draft() {
+            return;
+        }
         // Prefer the stable user id when we have one; fall back to username.
         let request = match user_id {
             Some(id) if !id.is_empty() => cs_api::CmailStartRequest::by_user_id(id),
@@ -7151,7 +7574,10 @@ impl App {
                 .list_bookmarks(cursor.as_deref(), None)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::BookmarksMore(result));
+            let _ = tx.send(BgEvent::BookmarksMore {
+                after: cursor,
+                result,
+            });
         });
     }
 
@@ -7364,7 +7790,11 @@ impl App {
                 .list_topic_posts(&slug, cursor.as_deref(), None)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::TopicFeedMore { slug, result });
+            let _ = tx.send(BgEvent::TopicFeedMore {
+                slug,
+                after: cursor,
+                result,
+            });
         });
     }
 
@@ -7388,7 +7818,10 @@ impl App {
                 .list_guilds(cursor.as_deref(), None)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::GuildsMore(result));
+            let _ = tx.send(BgEvent::GuildsMore {
+                after: cursor,
+                result,
+            });
         });
     }
 
@@ -7475,14 +7908,22 @@ impl App {
                         .list_guild_threads(&slug, cursor.as_deref(), None)
                         .await
                         .map_err(|e| note_api_err(&tx, e));
-                    let _ = tx.send(BgEvent::GuildThreadsMore { slug, result });
+                    let _ = tx.send(BgEvent::GuildThreadsMore {
+                        slug,
+                        after: cursor,
+                        result,
+                    });
                 }
                 GuildTab::Members => {
                     let result = client
                         .list_guild_members(&slug, cursor.as_deref(), None)
                         .await
                         .map_err(|e| note_api_err(&tx, e));
-                    let _ = tx.send(BgEvent::GuildMembersMore { slug, result });
+                    let _ = tx.send(BgEvent::GuildMembersMore {
+                        slug,
+                        after: cursor,
+                        result,
+                    });
                 }
             }
         });
@@ -7566,19 +8007,29 @@ impl App {
                 .list_replies(&post_id, cursor.as_deref(), None)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::DetailRepliesMore { post_id, result });
+            let _ = tx.send(BgEvent::DetailRepliesMore {
+                post_id,
+                after: cursor,
+                result,
+            });
         });
     }
 
-    fn spawn_open_post_detail_by_id(&self, post_id: String, highlight_reply_id: Option<String>) {
+    fn spawn_open_post_detail_by_id(
+        &mut self,
+        post_id: String,
+        highlight_reply_id: Option<String>,
+    ) {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
+        let nav = self.next_nav();
         tokio::spawn(async move {
             let result = client
                 .get_entry(&post_id)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
             let _ = tx.send(BgEvent::OpenPostDetail {
+                nav,
                 result,
                 highlight_reply_id,
             });
@@ -7587,15 +8038,17 @@ impl App {
 
     /// [`Self::spawn_open_post_detail_by_id`] for a post known only by its
     /// author and slug (§ Get User's Entry by Slug).
-    fn spawn_open_post_detail_by_slug(&self, username: String, slug: String) {
+    fn spawn_open_post_detail_by_slug(&mut self, username: String, slug: String) {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
+        let nav = self.next_nav();
         tokio::spawn(async move {
             let result = client
                 .get_entry_by_slug(&username, &slug)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
             let _ = tx.send(BgEvent::OpenPostDetail {
+                nav,
                 result,
                 highlight_reply_id: None,
             });
@@ -7626,6 +8079,7 @@ impl App {
     fn spawn_fetch_image(&self, owner: ImageOwner, url: String) {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
+        self.images_in_flight.set(self.images_in_flight.get() + 1);
         tokio::spawn(async move {
             let result = client.fetch_image(&url).await.map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::ImageFetched { owner, url, result });
@@ -8080,7 +8534,6 @@ impl App {
     ) {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
-        let more = cursor.is_some();
         tokio::spawn(async move {
             match tab {
                 ProfileTab::Info => {} // Info uses the User fetch.
@@ -8091,7 +8544,7 @@ impl App {
                         .map_err(|e| note_api_err(&tx, e));
                     let _ = tx.send(BgEvent::ProfilePosts {
                         target,
-                        more,
+                        after: cursor,
                         result,
                     });
                 }
@@ -8102,7 +8555,7 @@ impl App {
                         .map_err(|e| note_api_err(&tx, e));
                     let _ = tx.send(BgEvent::ProfileReplies {
                         target,
-                        more,
+                        after: cursor,
                         result,
                     });
                 }
@@ -8118,7 +8571,7 @@ impl App {
                         .map_err(|e| note_api_err(&tx, e));
                     let _ = tx.send(BgEvent::ProfileFollowers {
                         target,
-                        more,
+                        after: cursor,
                         result,
                     });
                 }
@@ -8134,12 +8587,12 @@ impl App {
                         .map_err(|e| note_api_err(&tx, e));
                     let _ = tx.send(BgEvent::ProfileFollowing {
                         target,
-                        more,
+                        after: cursor,
                         result,
                     });
                 }
                 ProfileTab::Guilds => {
-                    // `cursor` and `more` mean nothing here: § List a User's
+                    // `cursor` means nothing here: § List a User's
                     // Guilds answers with every guild at once, so each result
                     // replaces the tab rather than extending it.
                     let result = client
@@ -8177,7 +8630,8 @@ impl App {
         });
     }
 
-    fn spawn_update_own_profile(&self, update: ProfileUpdate) {
+    /// `form` is the edit form this came from, `None` for a pin.
+    fn spawn_update_own_profile(&self, update: ProfileUpdate, form: Option<u64>) {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
@@ -8185,7 +8639,7 @@ impl App {
                 .update_own_profile(&update)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::ProfileUpdated(result));
+            let _ = tx.send(BgEvent::ProfileUpdated { form, result });
         });
     }
 
@@ -8226,10 +8680,17 @@ impl App {
     }
 
     async fn start_compose(&mut self, kind: ComposeKind, prefill: String) {
+        if self.reopen_unsent_compose(&kind) {
+            return;
+        }
+        if kind == ComposeKind::NewEntry {
+            self.spawn_public_by_default_load();
+        }
         if Self::external_editor_set() {
             match self.run_editor(prefill).await {
                 Ok(content) if !content.trim().is_empty() => {
-                    self.push_screen(Screen::Compose(ComposeScreen::new(kind, content)));
+                    let screen = self.new_compose(kind, content);
+                    self.push_screen(Screen::Compose(screen));
                 }
                 Ok(_) => self.toast_editor_empty(),
                 Err(msg) => self.toast_editor_failed(&msg),
@@ -8246,6 +8707,51 @@ impl App {
         self.push_screen(Screen::Editor(screen));
     }
 
+    /// The options screen for a body just written. A new post starts out as
+    /// public or private as the account's own setting says; the reader still
+    /// sees which before it is sent.
+    fn new_compose(&self, kind: ComposeKind, content: String) -> ComposeScreen {
+        let public = kind == ComposeKind::NewEntry && self.public_by_default;
+        let mut screen = ComposeScreen::new(kind, content);
+        screen.is_public |= public;
+        screen
+    }
+
+    /// Read "default new posts to public" while the post is being written. Read
+    /// every time, since the website can change it too; § Get Settings has no
+    /// rate limit.
+    fn spawn_public_by_default_load(&self) {
+        let client = self.client.clone();
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            match client.get_settings().await {
+                Ok(s) => {
+                    let on = s.default_public_post.unwrap_or(false);
+                    let _ = tx.send(BgEvent::PublicByDefault(on));
+                }
+                Err(e) => {
+                    let msg = note_api_err(&tx, e);
+                    tracing::debug!(error = %msg, "default post visibility load failed");
+                }
+            }
+        });
+    }
+
+    /// Put text on the reader's clipboard and say so.
+    fn copy_text(&mut self, text: &str) {
+        // OSC 52 has no reply, so a terminal that ignores it looks exactly like
+        // one that acted. The toast says what we did, not what the terminal did
+        // with it.
+        self.toast = Some(match super::clipboard::copy(text) {
+            Ok(true) => Toast::confirmation("copied"),
+            Ok(false) => Toast::warning("too long to copy"),
+            Err(e) => {
+                tracing::debug!(error = %e, "clipboard write failed");
+                Toast::warning("couldn't copy")
+            }
+        });
+    }
+
     /// Apply a built-in editor save, routing its content to the next screen by
     /// the editor's purpose: a fresh body opens the compose confirm view; a
     /// Ctrl+E re-edit returns to the compose screen it came from.
@@ -8259,7 +8765,7 @@ impl App {
                 kind,
                 prefill_topics,
             } => {
-                let mut screen = ComposeScreen::new(kind, content);
+                let mut screen = self.new_compose(kind, content);
                 if !prefill_topics.is_empty() {
                     screen.topics_input = prefill_topics.join(", ");
                 }
@@ -8287,8 +8793,9 @@ impl App {
                 // sends it. (conversation_id is implicit — only one is open.)
                 let _ = conversation_id;
                 self.pop_screen();
-                if let Screen::Cmail(s) = &mut self.screen {
-                    s.set_draft_and_focus(content);
+                match &mut self.screen {
+                    Screen::Cmail(s) => s.set_draft_and_focus(content),
+                    _ => self.copy_text(&content),
                 }
                 // `set_draft_and_focus` doesn't go through `handle_key`, so it
                 // can't emit an intent; ask the screen directly whether the
@@ -8302,8 +8809,9 @@ impl App {
             EditorPurpose::CircMessage { room_id } => {
                 let _ = room_id;
                 self.pop_screen();
-                if let Screen::Circ(s) = &mut self.screen {
-                    s.set_draft_and_focus(content);
+                match &mut self.screen {
+                    Screen::Circ(s) => s.set_draft_and_focus(content),
+                    _ => self.copy_text(&content),
                 }
             }
         }
@@ -8334,9 +8842,10 @@ impl App {
     }
 
     fn spawn_compose_submit(&self) {
-        let (kind, content, title, slug, topics, attachments, new_entry, event, entry_edit) =
+        let (form, kind, content, title, slug, topics, attachments, new_entry, event, entry_edit) =
             match &self.screen {
                 Screen::Compose(s) => (
+                    s.id,
                     s.kind.clone(),
                     s.content.clone(),
                     s.title_to_send(),
@@ -8367,7 +8876,7 @@ impl App {
                         .await
                         .map(|created| (created.post_id, created.slug))
                         .map_err(|e| note_api_err(&tx, e));
-                    let _ = tx.send(BgEvent::EntryCreated(result));
+                    let _ = tx.send(BgEvent::EntryCreated { form, result });
                 }
                 ComposeKind::Reply {
                     post_id,
@@ -8377,22 +8886,26 @@ impl App {
                         .create_reply(&post_id, &content, parent_reply_id.as_deref(), &attachments)
                         .await
                         .map_err(|e| reply_error_text(&e).unwrap_or_else(|| note_api_err(&tx, e)));
-                    let _ = tx.send(BgEvent::ReplyCreated(result));
+                    let _ = tx.send(BgEvent::ReplyCreated {
+                        form,
+                        post_id,
+                        result,
+                    });
                 }
                 ComposeKind::NewNote => {
                     let result = client
                         .create_note(&content, &topics)
                         .await
                         .map_err(|e| note_api_err(&tx, e));
-                    let _ = tx.send(BgEvent::NoteCreated(result));
+                    let _ = tx.send(BgEvent::NoteSaved { form, result });
                 }
-                ComposeKind::UpdateNote { note_id } => {
+                ComposeKind::UpdateNote { note_id, .. } => {
                     let result = client
                         .update_note(&note_id, &content, &topics)
                         .await
                         .map(|()| note_id)
                         .map_err(|e| note_api_err(&tx, e));
-                    let _ = tx.send(BgEvent::NoteUpdated(result));
+                    let _ = tx.send(BgEvent::NoteSaved { form, result });
                 }
                 ComposeKind::GuildThread { guild_slug } => {
                     let result = client
@@ -8408,6 +8921,7 @@ impl App {
                         .map(|created| created.post_id)
                         .map_err(|e| note_api_err(&tx, e));
                     let _ = tx.send(BgEvent::GuildThreadCreated {
+                        form,
                         slug: guild_slug,
                         result,
                     });
@@ -8424,6 +8938,7 @@ impl App {
                         .map(|_| post_id)
                         .map_err(|e| note_api_err(&tx, e));
                     let _ = tx.send(BgEvent::EntryEdited {
+                        form,
                         edit: Box::new(edit),
                         result,
                     });
@@ -8434,7 +8949,11 @@ impl App {
                         .await
                         .map(|_| reply_id)
                         .map_err(|e| note_api_err(&tx, e));
-                    let _ = tx.send(BgEvent::ReplyEdited { content, result });
+                    let _ = tx.send(BgEvent::ReplyEdited {
+                        form,
+                        content,
+                        result,
+                    });
                 }
             }
         });
@@ -8447,9 +8966,8 @@ impl App {
             let result = client
                 .delete_entry(&post_id)
                 .await
-                .map(|()| post_id)
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::EntryDeleted(result));
+            let _ = tx.send(BgEvent::EntryDeleted { post_id, result });
         });
     }
 
@@ -8459,11 +8977,17 @@ impl App {
         prefill: String,
         topics: Vec<String>,
     ) {
+        let kind = ComposeKind::UpdateNote {
+            note_id,
+            topics: topics.clone(),
+        };
+        if self.reopen_unsent_compose(&kind) {
+            return;
+        }
         if Self::external_editor_set() {
             match self.run_editor(prefill).await {
                 Ok(content) if !content.trim().is_empty() => {
-                    let mut screen =
-                        ComposeScreen::new(ComposeKind::UpdateNote { note_id }, content);
+                    let mut screen = ComposeScreen::new(kind, content);
                     screen.topics_input = topics.join(", ");
                     self.push_screen(Screen::Compose(screen));
                 }
@@ -8474,7 +8998,7 @@ impl App {
         }
         let screen = EditorScreen::new(
             EditorPurpose::NewBody {
-                kind: ComposeKind::UpdateNote { note_id },
+                kind,
                 prefill_topics: topics,
             },
             &prefill,
@@ -8502,7 +9026,10 @@ impl App {
                 .list_notes(cursor.as_deref(), None)
                 .await
                 .map_err(|e| note_api_err(&tx, e));
-            let _ = tx.send(BgEvent::NotesMore(result));
+            let _ = tx.send(BgEvent::NotesMore {
+                after: cursor,
+                result,
+            });
         });
     }
 
@@ -8547,19 +9074,64 @@ impl App {
         });
     }
 
-    /// Push the current follow/mute sets into whichever topic screen is active.
+    /// Push the current follow/mute sets into every topic screen that is open.
     fn push_topic_prefs(&mut self) {
-        match &mut self.screen {
-            Screen::Topics(s) => {
-                s.set_topic_prefs(self.topic_follows.clone(), self.topic_mutes.clone());
+        for screen in std::iter::once(&mut self.screen).chain(&mut self.back_stack) {
+            match screen {
+                Screen::Topics(s) => {
+                    s.set_topic_prefs(self.topic_follows.clone(), self.topic_mutes.clone());
+                }
+                Screen::TopicFeed(s) => {
+                    let followed = self.topic_follows.contains(&s.slug);
+                    let muted = self.topic_mutes.contains(&s.slug);
+                    s.set_topic_state(followed, muted);
+                }
+                _ => {}
             }
-            Screen::TopicFeed(s) => {
-                let followed = self.topic_follows.contains(&s.slug);
-                let muted = self.topic_mutes.contains(&s.slug);
-                s.set_topic_state(followed, muted);
-            }
-            _ => {}
         }
+    }
+
+    /// Whether the account's own lists have arrived, so that a toggle changes
+    /// them rather than replacing them. Says so when not, and asks for them if
+    /// nothing has.
+    fn topic_prefs_ready(&mut self) -> bool {
+        if !self.topic_prefs_known {
+            self.toast = Some(Toast::warning(
+                "still loading your topics · try again in a moment",
+            ));
+            self.load_topic_prefs();
+        }
+        self.topic_prefs_known
+    }
+
+    /// Fetch the topic lists, unless that is done or under way.
+    fn load_topic_prefs(&mut self) {
+        if !self.topic_prefs_loaded {
+            self.topic_prefs_loaded = true;
+            self.spawn_topic_prefs_load();
+        }
+    }
+
+    /// A topic was followed or muted here: show it and save it.
+    fn topic_prefs_toggled(&mut self) {
+        // A load already on its way holds the list from before this change.
+        self.topic_prefs_epoch = self.topic_prefs_epoch.wrapping_add(1);
+        self.push_topic_prefs();
+        self.save_topic_prefs();
+    }
+
+    /// Save the lists that changed, one request at a time.
+    fn save_topic_prefs(&mut self) {
+        if self.topic_prefs_saving || self.topic_prefs_unsaved == (false, false) {
+            return;
+        }
+        let (follows, mutes) = std::mem::take(&mut self.topic_prefs_unsaved);
+        self.topic_prefs_saving = true;
+        self.spawn_save_topic_prefs(SettingsUpdate {
+            followed_topics: follows.then(|| self.topic_follows.clone()),
+            muted_topics: mutes.then(|| self.topic_mutes.clone()),
+            ..Default::default()
+        });
     }
 
     /// Fetch the user's followed/muted topic slugs from settings (lazy, once).
@@ -8614,7 +9186,7 @@ impl App {
         });
     }
 
-    fn spawn_unread_count_poller(&self) {
+    fn spawn_unread_count_poller(&self) -> tokio::task::AbortHandle {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
         let wake = self.offline_notify.clone();
@@ -8659,7 +9231,8 @@ impl App {
                     () = wake.notified() => {}
                 }
             }
-        });
+        })
+        .abort_handle()
     }
 
     /// Subscribe to the caller's `user_conversations` RTDB node so unread changes
@@ -8667,16 +9240,16 @@ impl App {
     /// only as a "something changed" poke that triggers an accurate REST count —
     /// so an unknown RTDB payload schema can't corrupt the badge, and if the
     /// subscription fails the periodic poll still keeps it current.
-    fn spawn_cmail_conversations_stream(&self) {
+    fn spawn_cmail_conversations_stream(&self) -> tokio::task::AbortHandle {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
-        tokio::spawn(cmail_conversations_stream_loop(client, tx));
+        tokio::spawn(cmail_conversations_stream_loop(client, tx)).abort_handle()
     }
 
-    fn spawn_cmail_unread_poller(&self) {
+    fn spawn_cmail_unread_poller(&self) -> tokio::task::AbortHandle {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
-        let wake = self.offline_notify.clone();
+        let wake = self.cmail_notify.clone();
         let online_delay = crate::config::get().cmail_refresh_secs;
         tokio::spawn(async move {
             // Same shape as the notifications badge poller: it runs globally so
@@ -8710,7 +9283,8 @@ impl App {
                     () = wake.notified() => {}
                 }
             }
-        });
+        })
+        .abort_handle()
     }
 
     /// A slow background poll of the feed head. While the user is viewing the
@@ -8721,7 +9295,7 @@ impl App {
     /// One long-lived task, like the unread poller. Errors are funnelled through
     /// `note_api_err` for the connectivity side-channel but otherwise stay
     /// silent — a background poll must never nag the user.
-    fn spawn_feed_head_poller(&self) {
+    fn spawn_feed_head_poller(&self) -> tokio::task::AbortHandle {
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
         let active = self.feed_active.clone();
@@ -8744,12 +9318,32 @@ impl App {
                     }
                 }
             }
-        });
+        })
+        .abort_handle()
     }
 }
 
-/// Build a synthetic key-press event (used to translate mouse-wheel scrolls into
-/// the same one-step navigation as the arrow keys).
+/// Resolves when the process is asked to end from outside.
+#[cfg(unix)]
+async fn terminated() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut term), Ok(mut hangup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = hangup.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminated() {
+    std::future::pending().await
+}
+
 /// Collapse runs of same-direction mouse-wheel events within one input burst,
 /// keeping the first of each run. Some terminals/compositors emit several wheel
 /// events per physical notch (high-resolution scrolling); without this, one
@@ -8780,6 +9374,8 @@ fn coalesce_scroll(batch: Vec<Event>) -> Vec<Event> {
     out
 }
 
+/// Build a synthetic key-press event (used to translate mouse-wheel scrolls into
+/// the same one-step navigation as the arrow keys).
 fn synthetic_key(code: KeyCode) -> event::KeyEvent {
     event::KeyEvent::new(code, KeyModifiers::empty())
 }
@@ -8796,7 +9392,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 /// This replaces the bare `.map_err(|e| note_api_err(&tx, e))` at every authenticated
 /// API spawn site, so connectivity/auth conditions reach the central funnel
 /// without disturbing any screen's `Result<_, String>` handling.
-fn note_api_err(tx: &mpsc::UnboundedSender<BgEvent>, e: ApiError) -> String {
+fn note_api_err(tx: &BgSender, e: ApiError) -> String {
     let signal = if e.is_transport() {
         ApiSignal::Offline
     } else if e.is_rate_limited() {
@@ -8830,21 +9426,12 @@ fn note_api_err(tx: &mpsc::UnboundedSender<BgEvent>, e: ApiError) -> String {
     e.user_message()
 }
 
-/// The lifetime of one live RTDB C-Mail stream. Holds the SSE connection open,
-/// forwards parsed messages tagged with `epoch`, and stops as soon as its
-/// generation is superseded (the user opened another conversation or left).
-///
-/// Reconnection is deliberately conservative: only a token expiry
-/// (`auth_revoked`) triggers a reopen, and only after a successful refresh with a
-/// short pause and a hard cap, never a tight loop (v0.8.4 § "don't reconnect in
-/// a loop"). Any other stream end simply turns live updates off for this view;
-/// the unread poll and manual `r` still keep it current.
 /// Periodically re-read the open C-Mail conversation over REST and merge the
 /// newest window in (`apply_live` de-dupes) — the reliable refresh path even
 /// when the SSE stream doesn't deliver. Stops when its generation is superseded.
 async fn cmail_conversation_poll_loop(
     client: Client,
-    tx: mpsc::UnboundedSender<BgEvent>,
+    tx: BgSender,
     conversation_id: String,
     epoch: u64,
     epoch_ref: Arc<AtomicU64>,
@@ -8890,9 +9477,16 @@ async fn cmail_conversation_poll_loop(
     }
 }
 
+/// The lifetime of one live RTDB C-Mail stream. Holds the SSE connection open,
+/// forwards parsed messages tagged with `epoch`, and stops as soon as its
+/// generation is superseded (the user opened another conversation or left).
+///
+/// A dropped connection is reopened after a growing pause and a token refresh,
+/// at most [`MAX_RECONNECT_ATTEMPTS`] times in a row, never in a tight loop
+/// (§ "don't reconnect in a loop"). Past that the REST poll carries the thread.
 async fn cmail_stream_loop(
     client: Client,
-    tx: mpsc::UnboundedSender<BgEvent>,
+    tx: BgSender,
     conversation_id: String,
     epoch: u64,
     epoch_ref: Arc<AtomicU64>,
@@ -9108,7 +9702,7 @@ fn circ_poll_interval(last_live_ms: i64, now_ms: i64) -> Duration {
 
 async fn circ_room_poll_loop(
     client: Client,
-    tx: mpsc::UnboundedSender<BgEvent>,
+    tx: BgSender,
     room_id: String,
     epoch: u64,
     epoch_ref: Arc<AtomicU64>,
@@ -9179,7 +9773,7 @@ async fn circ_room_poll_loop(
 /// precisely when the next one matters.
 async fn circ_room_users_poll_loop(
     client: Client,
-    tx: mpsc::UnboundedSender<BgEvent>,
+    tx: BgSender,
     room_id: String,
     epoch: u64,
     epoch_ref: Arc<AtomicU64>,
@@ -9242,7 +9836,7 @@ fn reconnect_delay(attempt: u32) -> Duration {
 
 async fn circ_stream_loop(
     client: Client,
-    tx: mpsc::UnboundedSender<BgEvent>,
+    tx: BgSender,
     room_id: String,
     epoch: u64,
     epoch_ref: Arc<AtomicU64>,
@@ -9432,7 +10026,7 @@ async fn circ_stream_loop(
 /// through `POST /v1/circ/:roomId/presence`, never through an RTDB write.
 async fn circ_presence_stream_loop(
     client: Client,
-    tx: mpsc::UnboundedSender<BgEvent>,
+    tx: BgSender,
     room_id: String,
     epoch: u64,
     epoch_ref: Arc<AtomicU64>,
@@ -9569,7 +10163,7 @@ async fn circ_presence_stream_loop(
 /// Epoch-guarded like the streams, so leaving the room stops the heartbeat.
 async fn circ_presence_beat_loop(
     client: Client,
-    tx: mpsc::UnboundedSender<BgEvent>,
+    tx: BgSender,
     room_id: String,
     epoch: u64,
     epoch_ref: Arc<AtomicU64>,
@@ -9626,7 +10220,7 @@ async fn circ_presence_beat_loop(
 /// generation so leaving the thread drops late events.
 async fn cmail_presence_stream_loop(
     client: Client,
-    tx: mpsc::UnboundedSender<BgEvent>,
+    tx: BgSender,
     conversation_id: String,
     epoch: u64,
     epoch_ref: Arc<AtomicU64>,
@@ -9751,7 +10345,7 @@ async fn cmail_presence_stream_loop(
 /// accurate REST unread refresh (so the badge/toast are real-time without parsing
 /// the RTDB payload). Errors terminate the stream, leaving the periodic poll as
 /// the correctness fallback, and only a token expiry reconnects (bounded, no loop).
-async fn cmail_conversations_stream_loop(client: Client, tx: mpsc::UnboundedSender<BgEvent>) {
+async fn cmail_conversations_stream_loop(client: Client, tx: BgSender) {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let mut reconnects: u32 = 0;
 
@@ -10091,6 +10685,11 @@ fn first_line(s: &str) -> String {
 }
 
 #[cfg(test)]
+mod input_tests;
+#[cfg(test)]
+mod lifecycle_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn the_poll_runs_fast_until_the_stream_has_proved_itself() {
@@ -10170,7 +10769,12 @@ mod tests {
     }
 
     fn test_app() -> App {
-        let client = cs_api::Client::new().expect("client builds");
+        // Port 1 refuses at once: a test that lets a spawned request run must
+        // never reach the real API (its terms forbid automated traffic).
+        let client = cs_api::Client::builder()
+            .base_url_str("http://127.0.0.1:1")
+            .and_then(cs_api::ClientBuilder::build)
+            .expect("client builds");
         App::with_theme(client, "you@example.com".into(), ThemeKind::Cyber, None)
     }
 
@@ -10681,6 +11285,7 @@ mod tests {
         );
         app.screen = Screen::Topics(s);
         app.current_root = Some(RootKind::Topics);
+        app.topic_prefs_known = true;
 
         app.handle_terminal_event(key_event(KeyCode::Char('f')))
             .await;
@@ -10695,6 +11300,37 @@ mod tests {
             !app.topic_follows.iter().any(|s| s == "music"),
             "pressing f again unfollows"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_post_starts_as_public_as_the_account_says() {
+        let post = |app: &mut App, kind: ComposeKind| {
+            app.screen = Screen::Editor(EditorScreen::new(
+                EditorPurpose::NewBody {
+                    kind,
+                    prefill_topics: Vec::new(),
+                },
+                "hello",
+            ));
+            app.editor_save();
+            match &app.screen {
+                Screen::Compose(s) => s.is_public,
+                _ => panic!("expected the options screen"),
+            }
+        };
+        let mut app = test_app();
+        assert!(
+            !post(&mut app, ComposeKind::NewEntry),
+            "private until known"
+        );
+        app.handle_bg_event(BgEvent::PublicByDefault(true));
+        assert!(post(&mut app, ComposeKind::NewEntry));
+        assert!(
+            !post(&mut app, ComposeKind::NewNote),
+            "a note has no such flag"
+        );
+        app.handle_bg_event(BgEvent::PublicByDefault(false));
+        assert!(!post(&mut app, ComposeKind::NewEntry));
     }
 
     #[test]
@@ -10997,7 +11633,7 @@ mod tests {
 
     // --- Phase 7.3: reliability signals -------------------------------------
 
-    fn drain_signal(rx: &mut mpsc::UnboundedReceiver<BgEvent>) -> ApiSignal {
+    fn drain_signal(rx: &mut BgReceiver) -> ApiSignal {
         match rx.try_recv() {
             Ok(BgEvent::ApiSignal(s)) => s,
             other => panic!("expected an ApiSignal, got {other:?}"),
@@ -11006,7 +11642,7 @@ mod tests {
 
     #[test]
     fn note_api_err_classifies_and_preserves_message() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = bg_channel();
 
         // Rate limited → carries the retry hint; the display string still flows
         // through to the per-screen path unchanged.
@@ -11100,7 +11736,7 @@ mod tests {
 
     #[test]
     fn an_account_refusal_ends_the_session_and_says_why() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = bg_channel();
         let msg = note_api_err(
             &tx,
             ApiError::Account {
@@ -12285,6 +12921,7 @@ mod tests {
         app.screen = Screen::PostDetail(PostDetailScreen::new(test_entry("p1")));
 
         app.handle_bg_event(BgEvent::EntryEdited {
+            form: 0,
             edit: Box::new(EntryEdit {
                 content: Some("patched".into()),
                 ..EntryEdit::default()
@@ -12310,6 +12947,7 @@ mod tests {
         app.screen = Screen::PostDetail(detail);
 
         app.handle_bg_event(BgEvent::ReplyEdited {
+            form: 0,
             content: "reworded".into(),
             result: Ok("r1".into()),
         });
@@ -12526,7 +13164,7 @@ mod tests {
 
     #[test]
     fn note_api_err_signals_an_unverified_email_rather_than_a_dead_session() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = bg_channel();
         let msg = note_api_err(
             &tx,
             ApiError::Api {

@@ -26,7 +26,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-use super::app::BgEvent;
+use super::app::{BgEvent, BgSender};
 use super::theme::Theme;
 
 /// Boxed read/write halves of the IPC connection (unix socket or Windows pipe).
@@ -150,8 +150,19 @@ pub fn play(
     title: String,
     token: u64,
     volume: i64,
-    bg_tx: mpsc::UnboundedSender<BgEvent>,
+    bg_tx: BgSender,
 ) -> std::io::Result<Handle> {
+    // The address comes from another member's post or message, and mpv opens far
+    // more than the web: a path on this machine, a device, `edl://` and
+    // `lavfi://`, which build a stream out of other files. A track is on a web
+    // server, so nothing else is handed over.
+    if !super::open::is_openable(url) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to play a non-http(s) url",
+        ));
+    }
+    let url = url.trim();
     let sock = socket_path(token);
     // A stale socket file would make mpv refuse to bind; clear it first.
     #[cfg(unix)]
@@ -197,13 +208,16 @@ async fn run(
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     sock: PathBuf,
     token: u64,
-    bg_tx: mpsc::UnboundedSender<BgEvent>,
+    bg_tx: BgSender,
 ) {
-    let (mut reader, mut writer) = match connect_ipc(&sock).await {
-        Some((r, w)) => (Some(r), Some(w)),
-        None => (None, None),
-    };
-    let mut reader_done = reader.is_none();
+    // mpv opens its socket when it is ready, which on a cold disk or a busy
+    // machine is seconds after it starts. What is pressed before then is kept
+    // for it: giving up after one second left the controls dead for the track.
+    let connect = connect_ipc(&sock);
+    tokio::pin!(connect);
+    let mut early: Vec<String> = Vec::new();
+    let mut reader: Option<IpcReader> = None;
+    let mut writer: Option<IpcWriter> = None;
     // Last known track length, carried so a `time-pos` reply can be paired with
     // the gauge denominator from the preceding `duration` reply.
     let mut duration = 0.0f64;
@@ -215,12 +229,24 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            cmd = rx.recv() => match cmd {
-                Some(Cmd::TogglePause) => {
-                    write_cmd(&mut writer, r#"{"command":["cycle","pause"]}"#).await;
+            (r, w) = &mut connect, if writer.is_none() => {
+                reader = Some(r);
+                writer = Some(w);
+                for json in early.drain(..) {
+                    write_cmd(&mut writer, &json).await;
                 }
-                Some(Cmd::Volume(delta)) => {
-                    write_cmd(&mut writer, &format!(r#"{{"command":["add","volume",{delta}]}}"#)).await;
+            }
+            cmd = rx.recv() => match cmd {
+                Some(cmd @ (Cmd::TogglePause | Cmd::Volume(_))) => {
+                    let json = match cmd {
+                        Cmd::Volume(delta) => format!(r#"{{"command":["add","volume",{delta}]}}"#),
+                        _ => r#"{"command":["cycle","pause"]}"#.to_string(),
+                    };
+                    if writer.is_none() {
+                        early.push(json);
+                    } else {
+                        write_cmd(&mut writer, &json).await;
+                    }
                 }
                 // Explicit stop, or the handle was dropped: ask mpv to quit, then
                 // make sure it's gone.
@@ -239,7 +265,7 @@ async fn run(
                 write_cmd(&mut writer, r#"{"command":["get_property","duration"],"request_id":2}"#).await;
                 write_cmd(&mut writer, r#"{"command":["get_property","time-pos"],"request_id":1}"#).await;
             }
-            line = next_line(&mut reader), if !reader_done => match line {
+            line = next_line(&mut reader), if reader.is_some() => match line {
                 Some(l) => match parse_progress(&l) {
                     Some(Progress::Duration(d)) => duration = d,
                     Some(Progress::Position(p)) => {
@@ -253,7 +279,7 @@ async fn run(
                 },
                 // EOF (mpv closed the socket): stop reading so the branch goes idle
                 // instead of busy-looping. `try_wait` will catch the exit.
-                None => reader_done = true,
+                None => reader = None,
             }
         }
     }
@@ -265,8 +291,7 @@ async fn run(
 }
 
 /// Read one newline-delimited reply from mpv. Resolves to `None` on EOF/error;
-/// stays pending forever when there's no reader, so the select branch (guarded by
-/// `!reader_done`) simply never fires in that case.
+/// stays pending forever when there's no reader.
 async fn next_line(reader: &mut Option<IpcReader>) -> Option<String> {
     match reader {
         Some(r) => {
@@ -312,19 +337,18 @@ async fn write_cmd(writer: &mut Option<IpcWriter>, json: &str) {
     }
 }
 
-/// Connect to mpv's IPC endpoint, retrying briefly since the socket/pipe appears
-/// a moment after mpv launches. Returns the read+write halves, or `None` if it
-/// never shows (controls/progress then no-op, but playback + end-detection still
-/// work).
-async fn connect_ipc(sock: &Path) -> Option<(IpcReader, IpcWriter)> {
-    for _ in 0..50 {
+/// Connect to mpv's IPC endpoint, however long after launch it appears: often
+/// at first, then once a second. Playback and end-detection work without it.
+async fn connect_ipc(sock: &Path) -> (IpcReader, IpcWriter) {
+    let mut quick = 50;
+    loop {
         #[cfg(unix)]
         {
             if let Ok(stream) = tokio::net::UnixStream::connect(sock).await {
                 let (r, w) = stream.into_split();
                 let r: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(r);
                 let w: IpcWriter = Box::new(w);
-                return Some((tokio::io::BufReader::new(r), w));
+                return (tokio::io::BufReader::new(r), w);
             }
         }
         #[cfg(windows)]
@@ -334,12 +358,13 @@ async fn connect_ipc(sock: &Path) -> Option<(IpcReader, IpcWriter)> {
                 let (r, w) = tokio::io::split(pipe);
                 let r: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(r);
                 let w: IpcWriter = Box::new(w);
-                return Some((tokio::io::BufReader::new(r), w));
+                return (tokio::io::BufReader::new(r), w);
             }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let wait = if quick > 0 { 20 } else { 1000 };
+        quick -= i32::from(quick > 0);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
     }
-    None
 }
 
 /// A handle with no mpv process behind it, for tests elsewhere in the crate
@@ -639,6 +664,32 @@ mod tests {
             a.to_string_lossy()
                 .contains(&std::process::id().to_string()),
             "path is namespaced by pid: {a:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_mpv_slow_to_start_still_gets_its_controls() {
+        let sock = std::env::temp_dir().join(format!("cs-tui-slow-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let child = Command::new("sleep")
+            .arg("20")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (bg, _bg_rx) = crate::ui::app::bg_channel();
+        let task = tokio::spawn(run(child, rx, sock.clone(), 1, bg));
+        // mpv opens its socket a second and a half after it is launched.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind");
+        let connected = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+        let _ = tx.send(Cmd::Stop);
+        let _ = task.await;
+        let _ = std::fs::remove_file(&sock);
+        assert!(
+            connected.is_ok(),
+            "pause, volume and progress never connected"
         );
     }
 }

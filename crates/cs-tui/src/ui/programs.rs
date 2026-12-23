@@ -14,7 +14,7 @@
 //! "publishing is open to every member"), and manage your own programs. Saving
 //! a source to a file and publishing one from a file are what connect this to
 //! the machine that does the running.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -24,9 +24,10 @@ use cs_api::{
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, ListItem, Paragraph};
 use ratatui::Frame;
 
+use super::cells::Wrapped;
 use super::list::{self, TabState};
 use super::list_nav::{self, ListNav};
 use super::theme::Theme;
@@ -212,19 +213,22 @@ pub enum ProgramsMode {
     Gallery,
     /// One program's source at one release.
     Source {
-        program: Program,
+        program: Box<Program>,
         /// The release being read. `None` until the first fetch answers, then
         /// the number that came back, so `,`/`.` can walk the history.
         release: Option<u32>,
         source: Option<ProgramSource>,
         loading: bool,
         error: Option<String>,
-        scroll: u16,
+        scroll: usize,
         /// Max scroll offset for the last rendered size, recomputed each render.
         /// Scroll keys clamp to it, so the body cannot be pushed off into empty
         /// space with no way back but `g` — the same contract post detail and
         /// the help overlay keep.
-        max_scroll: Cell<u16>,
+        max_scroll: Cell<usize>,
+        /// The source wrapped to the width it was last drawn at. It can be a
+        /// megabyte, too much to decode and lay out again on every frame.
+        wrapped: RefCell<Option<(u16, Wrapped)>>,
     },
     /// The publish form.
     Publish(PublishForm),
@@ -460,6 +464,7 @@ impl ProgramsScreen {
             error,
             scroll,
             max_scroll,
+            wrapped,
         } = &mut self.mode
         else {
             return;
@@ -467,7 +472,6 @@ impl ProgramsScreen {
         if program.id != program_id {
             return;
         }
-        let _ = max_scroll;
         *loading = false;
         match result {
             Ok(fetched) => {
@@ -479,6 +483,7 @@ impl ProgramsScreen {
                 *error = None;
                 *scroll = 0;
                 max_scroll.set(0);
+                wrapped.take();
             }
             Err(msg) => *error = Some(msg),
         }
@@ -553,13 +558,14 @@ impl ProgramsScreen {
                 };
                 let program_id = program.id.clone();
                 self.mode = ProgramsMode::Source {
-                    program,
+                    program: Box::new(program),
                     release: None,
                     source: None,
                     loading: true,
                     error: None,
                     scroll: 0,
                     max_scroll: Cell::new(0),
+                    wrapped: RefCell::default(),
                 };
                 ProgramsIntent::LoadSource {
                     program_id,
@@ -760,7 +766,7 @@ impl ProgramsScreen {
             // A bare character only. `Ctrl+W` and `Ctrl+U` are reflexes for
             // "delete word" and "clear line"; without this they append `w` and
             // `u` to a path that is about to be written to disk.
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if !super::input::is_chord(&key) => {
                 if let Some(path) = self.save_prompt.as_mut() {
                     path.push(c);
                 }
@@ -771,7 +777,7 @@ impl ProgramsScreen {
     }
 
     fn handle_publish_key(&mut self, key: KeyEvent) -> ProgramsIntent {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = super::input::is_chord(&key);
         if ctrl && key.code == KeyCode::Char('d') {
             return self.submit_publish();
         }
@@ -876,6 +882,7 @@ impl ProgramsScreen {
                 error,
                 scroll,
                 max_scroll,
+                wrapped,
             } => render_source(
                 frame,
                 area,
@@ -887,6 +894,7 @@ impl ProgramsScreen {
                 error,
                 *scroll,
                 max_scroll,
+                wrapped,
             ),
             ProgramsMode::Publish(form) => render_publish(frame, area, theme, form),
             ProgramsMode::ConfirmRecall { name, purge, .. } => {
@@ -995,8 +1003,9 @@ fn render_source(
     source: Option<&ProgramSource>,
     loading: bool,
     error: &Option<String>,
-    scroll: u16,
-    max_scroll: &Cell<u16>,
+    scroll: usize,
+    max_scroll: &Cell<usize>,
+    wrapped: &RefCell<Option<(u16, Wrapped)>>,
 ) {
     let shown = release.unwrap_or(program.release);
     let block = Block::default()
@@ -1018,34 +1027,38 @@ fn render_source(
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(inner);
 
-    // Rows the body needs at this width, so the scroll keys have a floor to
-    // stop at. Only the text branch scrolls; the rest are a couple of lines.
-    let mut content_rows = 1usize;
-    let body: Paragraph<'_> = if loading {
-        Paragraph::new(Line::from(Span::styled("loading…", theme.accent_style())))
+    let pane = layout[0];
+    let lines = if loading {
+        vec![Line::styled("loading…", theme.accent_style())]
     } else if let Some(msg) = error {
-        Paragraph::new(Line::from(Span::styled(msg.clone(), theme.error_style())))
+        vec![Line::styled(msg.clone(), theme.error_style())]
     } else if let Some(fetched) = source {
-        match fetched.text() {
-            Some(text) => {
-                content_rows = wrapped_rows(&text, layout[0].width);
-                Paragraph::new(text).style(theme.base()).scroll((scroll, 0))
-            }
+        let mut wrapped = wrapped.borrow_mut();
+        if wrapped.as_ref().is_none_or(|cached| cached.0 != pane.width) {
+            *wrapped = fetched.text().map(|text| {
+                let lines: Vec<Line<'_>> = text.lines().map(Line::raw).collect();
+                (pane.width, Wrapped::new(&lines, pane.width))
+            });
+        }
+        if let Some((_, text)) = wrapped.as_ref() {
+            max_scroll.set(text.rows.len().saturating_sub(usize::from(pane.height)));
+            frame.buffer_mut().set_style(pane, theme.base());
+            text.render(frame, pane, scroll.min(max_scroll.get()), false);
+            Vec::new()
+        } else {
             // Nothing this client can render as text. Two different reasons,
             // and they read differently: a wasm module has no text form at all,
             // while a text runtime whose payload will not decode is a server
             // problem the reader should see as one rather than as "wasm".
-            None => {
-                content_rows = 2;
-                Paragraph::new(undisplayable_source_lines(fetched, theme))
-            }
+            undisplayable_source_lines(fetched, theme)
         }
     } else {
-        Paragraph::new(Line::from(Span::styled("no source", theme.muted_style())))
+        vec![Line::styled("no source", theme.muted_style())]
     };
-    let pane_rows = layout[0].height as usize;
-    max_scroll.set(u16::try_from(content_rows.saturating_sub(pane_rows)).unwrap_or(u16::MAX));
-    frame.render_widget(body.wrap(Wrap { trim: false }), layout[0]);
+    if !lines.is_empty() {
+        max_scroll.set(0);
+        super::hyperlink::render_linked_paragraph(frame, pane, &lines, 0, false);
+    }
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -1054,19 +1067,6 @@ fn render_source(
         ))),
         layout[1],
     );
-}
-
-/// How many rows `text` occupies once wrapped to `width`.
-///
-/// An approximation on purpose: it counts characters rather than display width,
-/// which is right for program source (ASCII in practice) and only ever
-/// over-estimates for wider glyphs, so the scroll floor stays reachable.
-fn wrapped_rows(text: &str, width: u16) -> usize {
-    let width = (width as usize).max(1);
-    text.lines()
-        .map(|line| line.chars().count().div_ceil(width).max(1))
-        .sum::<usize>()
-        .max(1)
 }
 
 /// The two-line stand-in for a source with no text form, saying which of the
@@ -1256,7 +1256,7 @@ fn render_confirm(frame: &mut Frame<'_>, area: Rect, theme: &Theme, name: &str, 
         .margin(1)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(inner);
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), layout[0]);
+    super::hyperlink::render_linked_paragraph(frame, layout[0], &lines, 0, false);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             // `y` and Esc are the two that are guaranteed to arrive: the shell

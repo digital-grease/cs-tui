@@ -34,7 +34,7 @@ struct ResendVerificationRequest<'a> {
 
 #[derive(Debug, Deserialize)]
 struct ResendVerificationResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     sent: bool,
 }
 
@@ -78,7 +78,13 @@ impl Client {
     /// `id_token`, `rtdb_token`, and `rtdb_url` fields. The `refresh_token` itself
     /// is preserved.
     pub async fn refresh(&self) -> Result<()> {
-        let refresh_token = self.tokens().await.refresh_token;
+        self.refresh_login(self.login_number().await).await
+    }
+
+    /// [`refresh`](Client::refresh) for sign-in `login`, which stores nothing
+    /// if that sign-in ends before the answer comes.
+    pub(crate) async fn refresh_login(&self, login: u64) -> Result<()> {
+        let refresh_token = self.tokens_of(login).await?.refresh_token;
         if refresh_token.is_empty() {
             return Err(ApiError::Unauthorized);
         }
@@ -103,9 +109,8 @@ impl Client {
         } else {
             Some(updated.rtdb_url)
         };
-        self.update_id_token(updated.id_token, new_rtdb, new_rtdb_url)
-            .await;
-        Ok(())
+        self.update_id_token(login, updated.id_token, new_rtdb, new_rtdb_url)
+            .await
     }
 
     /// `POST /v1/auth/resend-verification`, ask for a fresh verification mail
@@ -125,19 +130,22 @@ impl Client {
     /// every authenticated call does; without that, an hour-old session sent
     /// this, got a 401 and was logged out with its refresh token still good.
     pub async fn resend_verification(&self) -> Result<bool> {
-        match self.resend_verification_once().await {
-            Err(ApiError::Unauthorized) if !self.tokens().await.refresh_token.is_empty() => {
-                self.refresh()
+        let login = self.login_number().await;
+        match self.resend_verification_once(login).await {
+            Err(ApiError::Unauthorized)
+                if !self.tokens_of(login).await?.refresh_token.is_empty() =>
+            {
+                self.refresh_login(login)
                     .await
                     .map_err(crate::client::refresh_failure)?;
-                self.resend_verification_once().await
+                self.resend_verification_once(login).await
             }
             other => other,
         }
     }
 
-    async fn resend_verification_once(&self) -> Result<bool> {
-        let id_token = self.tokens().await.id_token;
+    async fn resend_verification_once(&self, login: u64) -> Result<bool> {
+        let id_token = self.tokens_of(login).await?.id_token;
         if id_token.is_empty() {
             return Err(ApiError::Unauthorized);
         }

@@ -9,6 +9,8 @@ mod bookmarks;
 mod circ;
 mod client;
 mod cmail;
+#[cfg(test)]
+mod decode_tests;
 mod endpoint;
 mod entries;
 mod envelope;

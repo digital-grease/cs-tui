@@ -211,7 +211,7 @@ pub struct CmailConversation {
     #[serde(default, deserialize_with = "deserialize_last_message")]
     pub last_message: Option<CmailMessage>,
     /// Milliseconds since Unix epoch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::notifications::lenient_epoch_ms")]
     pub last_message_at: Option<i64>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub unread_count: u32,
@@ -308,7 +308,7 @@ pub struct CmailTypingStatus {
     pub typing: bool,
     /// Milliseconds since Unix epoch: when they started typing. Absent when
     /// nobody is.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::notifications::lenient_epoch_ms")]
     pub since: Option<i64>,
     /// Milliseconds after the last refresh at which a flag goes stale; `0` when
     /// the server did not say.

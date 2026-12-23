@@ -100,25 +100,25 @@ impl Runtime {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Program {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub owner_username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub description: String,
 
     /// Absent means [`Runtime::Web`] (§ Programs), which is what `Default` gives.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub runtime: Runtime,
 
     /// The current release number. Machine-assigned and append-only.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub release: u32,
 
     /// Milliseconds since the Unix epoch, like every other program timestamp.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::notifications::lenient_epoch_ms")]
     pub published_at: Option<i64>,
 
     /// `?mine=1` only: whether the program is currently in the gallery.
@@ -165,29 +165,29 @@ impl Program {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgramSource {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub owner_username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub runtime: Runtime,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub release: u32,
 
     /// `utf8` or `base64` (§ Read the Source). Kept as sent rather than as an
     /// enum: it decides how `source` is read, so an unrecognised value has to
     /// be visible rather than silently folded into one of the two.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub encoding: String,
 
     /// The source as it arrived — text for `utf8`, base64 for `base64`. Go
     /// through [`ProgramSource::bytes`] or [`ProgramSource::text`] instead of
     /// reading this directly.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub source: String,
 }
 
@@ -420,17 +420,17 @@ impl NewProgram {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishedProgram {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub release: u32,
     /// The source matched the current release, so no new version was cut.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub unchanged: bool,
     /// A recalled program went back into the gallery at its existing version.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub restored: bool,
 }
 
@@ -451,17 +451,17 @@ impl PublishedProgram {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecalledProgram {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub name: String,
     /// Set by a plain recall: the program left the gallery, its release history
     /// stayed, and publishing again resumes from the next version.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub recalled: bool,
     /// Set by `?purge=1`: the record is gone and the slot it held against the
     /// program count is free again.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::null_as_default")]
     pub deleted: bool,
 }
 

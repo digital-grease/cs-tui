@@ -33,15 +33,14 @@
 //! [`super::hyperlink::osc8`], which strips control characters out of both the
 //! URL and the label first.
 use cs_api::{AudioAttachment, CircMessage, CmailMessage, MessageExtras};
-use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
 
 use super::art;
 use super::audio::JukeboxTrack;
-use super::hyperlink::osc8;
+use super::cells::{self, LinkRun};
 use super::markdown::InlineMark;
 use super::styles::{self, TextStyles};
 use super::theme::Theme;
@@ -64,6 +63,10 @@ pub const TOMBSTONE: &str = "⌫ message deleted";
 /// cIRC's action menu, which is exactly the step someone who does not know the
 /// blocks are a spoiler will not take. So the body names itself.
 pub const SPOILER_MARK: &str = "[spoiler]";
+
+/// Columns the message list keeps free on its left for the selection marker, in
+/// front of every body row's own indent.
+pub const LIST_GUTTER: usize = 2;
 
 /// Columns [`SPOILER_MARK`] occupies, the space in front of it included.
 ///
@@ -261,15 +264,14 @@ impl<'a> BodyLayout<'a> {
 
 /// A chip drawn under a message, and the URL it links to.
 ///
-/// Produced by [`message_chips`] and consumed by [`apply_chip_links`]. `label`
-/// is the chip exactly as it was drawn, including any truncation, because the
-/// link overlay finds the chip on screen by matching that text.
+/// `label` is the chip exactly as it was drawn, including any truncation,
+/// because the link overlay checks the screen shows that text before linking it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChipLink {
+struct ChipLink {
     /// The visible chip text, e.g. `[image]`.
-    pub label: String,
+    label: String,
     /// The link target.
-    pub url: String,
+    url: String,
 }
 
 /// What the "open" key should do for a message.
@@ -446,6 +448,46 @@ pub fn body_height(msg: ChatMessage<'_>, layout: BodyLayout<'_>) -> u16 {
     u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
+/// Prefixes a local-only notice, the way an IRC client marks its own output.
+const NOTICE_PREFIX: &str = "*** ";
+
+/// A local notice: `*** text`, no speaker row, no timestamp.
+///
+/// Deliberately shaped unlike a message. It has no author and no time, because
+/// nobody said it and it did not happen at a moment in the conversation; it is
+/// the client talking. Continuation rows align under the text rather than under
+/// the prefix, and so does a whole line that is `continued` from the notice
+/// above, so a multi-line `/help` reply reads as one block.
+pub fn notice_lines(
+    text: &str,
+    continued: bool,
+    theme: &Theme,
+    layout: BodyLayout<'_>,
+) -> Vec<Line<'static>> {
+    let style = theme.muted_style().add_modifier(Modifier::ITALIC);
+    let pad = " ".repeat(NOTICE_PREFIX.len());
+    let width = layout.width.saturating_sub(NOTICE_PREFIX.len()).max(1);
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for source in text.lines() {
+        for row in word_wrap(source, width) {
+            let lead = if rows.is_empty() && !continued {
+                NOTICE_PREFIX
+            } else {
+                pad.as_str()
+            };
+            rows.push(Line::from(Span::styled(format!("{lead}{row}"), style)));
+        }
+    }
+    if rows.is_empty() {
+        let lead = if continued { "" } else { NOTICE_PREFIX };
+        rows.push(Line::from(Span::styled(lead.to_string(), style)));
+    }
+    if let Some(max) = layout.max_rows {
+        rows.truncate(max.max(1));
+    }
+    rows
+}
+
 /// Rendered height of a whole message: the caller's `header_rows` plus its body.
 ///
 /// cIRC and C-Mail both draw one header row (name, admin star, timestamp), so
@@ -460,89 +502,64 @@ pub fn message_height(msg: ChatMessage<'_>, layout: BodyLayout<'_>, header_rows:
     header_rows.saturating_add(body_height(msg, layout))
 }
 
-/// The chips [`body_lines`] will draw for this message, in the order it draws
-/// them.
+/// The chips [`body_lines`] draws for this message, each with the number of body
+/// rows above it.
 ///
-/// Hand these to [`apply_chip_links`] after the pane is rendered. Empty for a
-/// deleted message, which renders only its tombstone.
-///
-/// ```ignore
-/// let chips = chat::message_chips(m.into(), chat::BodyLayout::new(body_width));
-/// ```
-#[must_use]
-pub fn message_chips(msg: ChatMessage<'_>, layout: BodyLayout<'_>) -> Vec<ChipLink> {
-    // Derived from the same rows the renderer draws, so the two cannot disagree
-    // about which chips exist. That matters because [`apply_chip_links`] pairs
-    // the chips it is given against the chip runs it finds on screen: a chip
-    // listed here but cut by a `max_rows` cap, or suppressed by a tombstone,
-    // would shift every later chip onto another message's URL.
-    body_rows(msg, layout)
-        .into_iter()
-        .filter_map(|row| match row {
-            BodyRow::Chip(chip) => Some(chip),
-            _ => None,
-        })
-        .collect()
+/// Derived from the same rows the renderer draws, so the two cannot disagree
+/// about which chips exist or where they are: one cut by a `max_rows` cap is not
+/// here, and a deleted message, which renders only its tombstone, has none.
+fn message_chips(msg: ChatMessage<'_>, layout: BodyLayout<'_>) -> Vec<(u16, ChipLink)> {
+    let mut above = 0u16;
+    let mut out = Vec::new();
+    for row in body_rows(msg, layout) {
+        let height = match row {
+            BodyRow::ImageGap { rows, .. } => rows,
+            BodyRow::Chip(chip) => {
+                out.push((above, chip));
+                1
+            }
+            _ => 1,
+        };
+        above = above.saturating_add(height);
+    }
+    out
 }
 
-/// The chips of a run of messages, in the order they are drawn.
-///
-/// The pane-wide list [`apply_chip_links`] expects: pass every message the pane
-/// holds, in display order.
-///
-/// ```ignore
-/// let chips = chat::collect_chips(messages.items.iter().map(Into::into), layout);
-/// ```
-#[must_use]
-pub fn collect_chips<'a>(
-    messages: impl IntoIterator<Item = ChatMessage<'a>>,
-    layout: BodyLayout<'_>,
-) -> Vec<ChipLink> {
-    messages
-        .into_iter()
-        .flat_map(|msg| message_chips(msg, layout))
-        .collect()
-}
-
-/// Overlay OSC 8 hyperlinks onto the chips drawn in `area`, returning how many
+/// Overlay OSC 8 hyperlinks onto one drawn message's chips, returning how many
 /// were linked.
 ///
-/// Call it after the message pane has been rendered, passing the chips produced
-/// by the messages the pane actually drew, starting at the list's scroll offset
-/// and in display order. Screens cannot compute the exact screen row of a chip
-/// (the list widget owns its scroll), so chips are located by matching their
-/// label in the buffer and then paired with `chips` TOP DOWN.
+/// Call it after the message pane has been rendered, with the layout the message
+/// was drawn with. `pane` is the rect the messages were drawn into, and
+/// `body_top` the screen row of the message's first body row, which is above the
+/// pane when the top edge cuts the message.
 ///
-/// Top down is what makes a scrolled pane safe. The list draws from its offset
-/// downwards and truncates whatever does not fit, so the visible chips are a
-/// PREFIX of the chips belonging to the messages from that offset on. Pairing
-/// from the bottom instead would assume the visible chips are a suffix of the
-/// whole thread, which only holds while the pane sits at the very bottom: scroll
-/// up one row and every chip would take the URL of a later message's attachment.
-///
-/// Fails safe twice over. A run only counts as a chip if the buffer drew it in
-/// [`chip_style`], so body text that merely reads `[image]` cannot masquerade as
-/// one and shift the pairing. And if the labels stop agreeing the walk stops
-/// rather than pointing a chip at another message's attachment. A chip whose
-/// label a wrapped row cut short, or that contains a double-width glyph the
-/// buffer pads, will not match and is left as plain text.
-///
-/// ```ignore
-/// chat::apply_chip_links(frame.buffer_mut(), messages_area, &chips, theme);
-/// ```
-pub fn apply_chip_links(buf: &mut Buffer, area: Rect, chips: &[ChipLink], theme: &Theme) -> usize {
-    if chips.is_empty() {
-        return 0;
-    }
-    let runs = find_chip_runs(buf, area, chips, chip_style(theme));
+/// Each chip is linked where its own message put it. Chips used to be found by
+/// scanning the pane for their label in the chip colours and paired up in order,
+/// but a message can draw both itself (``[`[image]`](https://x)`` is accented and
+/// underlined), and one that did shifted every link below it onto the attachment
+/// of the message before.
+pub fn link_chips(
+    buf: &mut Buffer,
+    pane: Rect,
+    body_top: i32,
+    msg: ChatMessage<'_>,
+    layout: BodyLayout<'_>,
+) -> usize {
+    let col = LIST_GUTTER + cells::width(layout.indent);
     let mut linked = 0;
-    for (chip, run) in chips.iter().zip(runs.iter()) {
-        if run.label != chip.label {
-            break;
-        }
-        if linkify_chip(buf, run, &chip.url) {
-            linked += 1;
-        }
+    for (above, chip) in message_chips(msg, layout) {
+        let row = body_top + i32::from(above) - i32::from(pane.y);
+        let Ok(row) = usize::try_from(row) else {
+            continue;
+        };
+        let run = LinkRun {
+            row,
+            col,
+            width: cells::width(&chip.label),
+            text: chip.label,
+            url: chip.url,
+        };
+        linked += usize::from(super::hyperlink::linkify_run(buf, pane, (col, row), &run));
     }
     linked
 }
@@ -653,6 +670,13 @@ pub fn jukebox_track(extras: &MessageExtras) -> Option<JukeboxTrack> {
     })
 }
 
+/// Whether `v` changes how a message reads: it hides a spoiler, or it has a
+/// text style that rewrites it (`/l33t`, `/flip`, `/cursive`).
+#[must_use]
+pub fn can_reveal(extras: &MessageExtras) -> bool {
+    has_spoiler(extras) || TextStyles::from_message(extras.style.as_ref()).substitutes()
+}
+
 /// Whether the message is hidden behind a spoiler, so the reveal key has
 /// something to do.
 ///
@@ -723,11 +747,22 @@ pub fn preview_text(extras: &MessageExtras, content: &str) -> Option<String> {
 /// message, which is a blank row in a conversation list rather than useful
 /// information. This falls back to the attachment's chip label, and renders a
 /// deleted message as the [`TOMBSTONE`] instead of the literal `[DELETED]` the
-/// wire carries.
+/// wire carries. A spoiler is named rather than told: the row is on screen
+/// before the reader has opened the conversation, let alone revealed it.
 ///
 /// ```ignore
-/// let row = one_line_preview(&chat::summary_text(&m.extras, &m.content), 48);
+/// let row = one_line_preview(&chat::list_summary(&m.extras, &m.content), 48);
 /// ```
+#[must_use]
+pub fn list_summary(extras: &MessageExtras, content: &str) -> String {
+    if has_spoiler(extras) && !extras.deleted {
+        return SPOILER_MARK.to_string();
+    }
+    summary_text(extras, content)
+}
+
+/// [`list_summary`] for a reader who has chosen to have the message itself, to
+/// copy it: a hidden spoiler comes along.
 #[must_use]
 pub fn summary_text(extras: &MessageExtras, content: &str) -> String {
     if extras.deleted {
@@ -742,17 +777,6 @@ pub fn summary_text(extras: &MessageExtras, content: &str) -> String {
         .first()
         .map(|c| c.label.clone())
         .unwrap_or_default()
-}
-
-/// Display width of `c` in terminal columns, counting an unprintable character
-/// as zero.
-///
-/// ```ignore
-/// let cols = chat::char_width('世');
-/// ```
-#[must_use]
-pub fn char_width(c: char) -> usize {
-    UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 /// Word-wrap `content` to `width` display columns (unicode-width aware). Words
@@ -772,7 +796,7 @@ pub fn word_wrap(content: &str, width: usize) -> Vec<String> {
         let mut cur = String::new();
         let mut cur_w = 0usize;
         for word in para.split_whitespace() {
-            let ww: usize = word.chars().map(char_width).sum();
+            let ww = cells::width(word);
             let sep = usize::from(!cur.is_empty());
             if cur_w + sep + ww <= width {
                 if sep == 1 {
@@ -791,13 +815,13 @@ pub fn word_wrap(content: &str, width: usize) -> Vec<String> {
                 cur_w = ww;
             } else {
                 // A word wider than the whole line: hard-break it by columns.
-                for ch in word.chars() {
-                    let cw = char_width(ch);
+                for glyph in cells::graphemes(word) {
+                    let cw = cells::cluster_width(glyph);
                     if cur_w + cw > width && !cur.is_empty() {
                         out.push(std::mem::take(&mut cur));
                         cur_w = 0;
                     }
-                    cur.push(ch);
+                    cur.push_str(glyph);
                     cur_w += cw;
                 }
             }
@@ -811,18 +835,6 @@ pub fn word_wrap(content: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// Break `content` at exactly `width` display columns without touching its
-/// spaces.
-///
-/// The wrapper for `/art`: § Commands says leading spaces are the picture, and
-/// [`word_wrap`] would collapse every run of them. Embedded newlines still
-/// start a new line, and the result always has at least one (possibly empty)
-/// line.
-///
-/// ```ignore
-/// let rows = chat::hard_wrap(&art::decode_art(&m.content), body_width);
-/// ```
-#[must_use]
 /// Word-wrap text that carries a per-character mark, keeping the two aligned.
 ///
 /// The same algorithm as [`word_wrap`], but carrying [`InlineMark`] alongside
@@ -866,7 +878,9 @@ fn word_wrap_marked(
             if word.is_empty() {
                 continue;
             }
-            let ww: usize = word.iter().map(|(c, _)| char_width(*c)).sum();
+            let letters: Vec<char> = word.iter().map(|(c, _)| *c).collect();
+            let glyphs = cells::clusters(&letters);
+            let ww: usize = glyphs.iter().map(|g| g.width).sum();
             let sep = usize::from(!cur.is_empty());
             if cur_w + sep + ww <= width {
                 if sep == 1 {
@@ -885,14 +899,16 @@ fn word_wrap_marked(
                 cur_w = ww;
             } else {
                 // A word wider than the whole line: hard-break it by columns.
-                for &(ch, m) in word {
-                    let cw = char_width(ch);
-                    if cur_w + cw > width && !cur.is_empty() {
+                let mut rest = word;
+                for glyph in glyphs {
+                    if cur_w + glyph.width > width && !cur.is_empty() {
                         cur_w = 0;
                         flush(&mut cur, &mut out);
                     }
-                    cur.push((ch, m));
-                    cur_w += cw;
+                    let (whole, tail) = rest.split_at(glyph.chars);
+                    cur.extend_from_slice(whole);
+                    rest = tail;
+                    cur_w += glyph.width;
                 }
             }
         }
@@ -904,19 +920,31 @@ fn word_wrap_marked(
     out
 }
 
+/// Break `content` at exactly `width` display columns without touching its
+/// spaces.
+///
+/// The wrapper for `/art`: § Commands says leading spaces are the picture, and
+/// [`word_wrap`] would collapse every run of them. Embedded newlines still
+/// start a new line, and the result always has at least one (possibly empty)
+/// line.
+///
+/// ```ignore
+/// let rows = chat::hard_wrap(&art::decode_art(&m.content), body_width);
+/// ```
+#[must_use]
 pub fn hard_wrap(content: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out: Vec<String> = Vec::new();
     for para in content.split('\n') {
         let mut cur = String::new();
         let mut cur_w = 0usize;
-        for ch in para.chars() {
-            let cw = char_width(ch);
+        for glyph in cells::graphemes(para) {
+            let cw = cells::cluster_width(glyph);
             if cur_w + cw > width && !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
                 cur_w = 0;
             }
-            cur.push(ch);
+            cur.push_str(glyph);
             cur_w += cw;
         }
         out.push(cur);
@@ -1520,120 +1548,9 @@ fn chip_style(theme: &Theme) -> Style {
         .add_modifier(Modifier::UNDERLINED)
 }
 
-/// One occurrence of a chip label found on screen.
-#[derive(Debug, Clone)]
-struct ChipRun {
-    x: u16,
-    y: u16,
-    cells: u16,
-    label: String,
-}
-
-/// Every occurrence of any chip's label inside `area` that was drawn in
-/// `style`, in draw order (rows top to bottom, columns left to right).
-///
-/// The style check is what separates a real chip from body text that happens to
-/// read like one: a message whose content is literally `[image]` would otherwise
-/// register as a run and shift every subsequent chip onto the wrong URL.
-fn find_chip_runs(buf: &Buffer, area: Rect, chips: &[ChipLink], style: Style) -> Vec<ChipRun> {
-    let mut labels: Vec<&str> = chips.iter().map(|c| c.label.as_str()).collect();
-    labels.sort_unstable();
-    labels.dedup();
-
-    let bounds = buf.area;
-    let x0 = area.x.max(bounds.x);
-    let y0 = area.y.max(bounds.y);
-    let x1 = area
-        .x
-        .saturating_add(area.width)
-        .min(bounds.x.saturating_add(bounds.width));
-    let y1 = area
-        .y
-        .saturating_add(area.height)
-        .min(bounds.y.saturating_add(bounds.height));
-
-    let mut out = Vec::new();
-    for y in y0..y1 {
-        let mut x = x0;
-        while x < x1 {
-            // Compare the attributes that define a chip rather than the whole
-            // Style: a painted cell reports concrete colors where `chip_style`
-            // leaves fields unset, so a straight equality never holds. The
-            // selected row recolors the background only, so the foreground and
-            // the underline both survive selection.
-            let styled_as_chip = buf.cell((x, y)).is_some_and(|c| {
-                let fg_matches = match style.fg {
-                    Some(fg) => c.fg == fg,
-                    None => true,
-                };
-                fg_matches && c.modifier.contains(style.add_modifier)
-            });
-            let hit = if styled_as_chip {
-                labels.iter().find_map(|label| {
-                    match_label_at(buf, x, y, x1, label).map(|cells| (cells, *label))
-                })
-            } else {
-                None
-            };
-            match hit {
-                Some((cells, label)) => {
-                    out.push(ChipRun {
-                        x,
-                        y,
-                        cells,
-                        label: label.to_string(),
-                    });
-                    x = x.saturating_add(cells.max(1));
-                }
-                None => x += 1,
-            }
-        }
-    }
-    out
-}
-
-/// How many cells `label` occupies starting at (`x`, `y`), or `None` if it is
-/// not drawn there.
-fn match_label_at(buf: &Buffer, x: u16, y: u16, limit: u16, label: &str) -> Option<u16> {
-    let mut seen = String::new();
-    let mut cx = x;
-    while cx < limit && seen.len() < label.len() {
-        seen.push_str(buf.cell((cx, y))?.symbol());
-        cx += 1;
-    }
-    if seen == label {
-        Some(cx - x)
-    } else {
-        None
-    }
-}
-
-/// Turn one found chip run into an OSC 8 hyperlink.
-///
-/// The whole `open, label, close` triple goes into the run's first cell and the
-/// rest of the run is flagged `skip`, which is the arrangement
-/// [`super::hyperlink`] documents: the escape sequence stays atomic, so a
-/// partial redraw can never leave a link open over unrelated cells.
-fn linkify_chip(buf: &mut Buffer, run: &ChipRun, url: &str) -> bool {
-    let url = url.trim();
-    if url.is_empty() || run.cells == 0 {
-        return false;
-    }
-    let sequence = osc8(url, &run.label);
-    let Some(cell) = buf.cell_mut((run.x, run.y)) else {
-        return false;
-    };
-    cell.set_symbol(&sequence);
-    for cx in (run.x + 1)..run.x.saturating_add(run.cells) {
-        if let Some(cell) = buf.cell_mut((cx, run.y)) {
-            cell.set_diff_option(CellDiffOption::Skip);
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::hyperlink::osc8;
     use super::*;
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
@@ -2005,7 +1922,7 @@ mod tests {
             extras: &extras,
         };
         let chips = message_chips(msg, BodyLayout::new(40).with_image_rows(6));
-        let labels: Vec<&str> = chips.iter().map(|c| c.label.as_str()).collect();
+        let labels: Vec<&str> = chips.iter().map(|c| c.1.label.as_str()).collect();
         assert!(
             !labels.contains(&"[image]"),
             "the still image is drawn, so naming it as well is redundant: {labels:?}",
@@ -2060,13 +1977,6 @@ mod tests {
         // A wide word that does fit is packed with a narrow one.
         assert_eq!(word_wrap("hi 世界", 8), vec!["hi 世界"]);
         assert_eq!(word_wrap("hi 世界", 6), vec!["hi", "世界"]);
-    }
-
-    #[test]
-    fn char_width_counts_columns_not_characters() {
-        assert_eq!(char_width('a'), 1);
-        assert_eq!(char_width('世'), 2);
-        assert_eq!(char_width('\u{200b}'), 0, "zero-width space");
     }
 
     #[test]
@@ -2482,7 +2392,7 @@ mod tests {
             for row in rows(msg, width) {
                 let cells: usize = row
                     .chars()
-                    .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+                    .map(|c| cells::width(c.encode_utf8(&mut [0; 4])))
                     .sum();
                 assert!(
                     cells <= INDENT.len() + width,
@@ -2686,7 +2596,7 @@ mod tests {
 
     #[test]
     fn the_chips_reported_are_the_chips_drawn() {
-        // apply_chip_links finds chips by their label, so the two must agree.
+        // A chip is linked where its label is drawn, so the two must agree.
         let e = MessageExtras {
             image_url: Some("https://cdn.example/pic.png".into()),
             audio_attachment: Some(track("Art of Noise", "Paranoimia", None)),
@@ -2696,36 +2606,15 @@ mod tests {
         let drawn = rows(msg, 60);
         let chips = message_chips(msg, layout(60));
         assert_eq!(chips.len(), 2);
-        for chip in &chips {
+        for (_, chip) in &chips {
             assert!(
                 drawn.iter().any(|row| row.contains(&chip.label)),
                 "{:?} was not drawn in {drawn:?}",
                 chip.label,
             );
         }
-        assert_eq!(chips[0].url, "https://cdn.example/pic.png");
-        assert_eq!(chips[1].url, "https://youtu.be/dQw4w9WgXcQ");
-    }
-
-    #[test]
-    fn collect_chips_keeps_the_messages_in_display_order() {
-        let first = MessageExtras {
-            image_url: Some("https://cdn.example/1.png".into()),
-            ..MessageExtras::default()
-        };
-        let second = MessageExtras {
-            gif_url: Some("https://cdn.example/2.gif".into()),
-            ..MessageExtras::default()
-        };
-        let chips = collect_chips(
-            [
-                ChatMessage::new("a", "", &first),
-                ChatMessage::new("b", "", &second),
-            ],
-            layout(40),
-        );
-        assert_eq!(chips[0].url, "https://cdn.example/1.png");
-        assert_eq!(chips[1].url, "https://cdn.example/2.gif");
+        assert_eq!(chips[0].1.url, "https://cdn.example/pic.png");
+        assert_eq!(chips[1].1.url, "https://youtu.be/dQw4w9WgXcQ");
     }
 
     #[test]
@@ -2790,85 +2679,114 @@ mod tests {
         assert_eq!((view.username, view.content), ("trinity", "yo"));
     }
 
-    /// Paint `rows` into a buffer of `width` columns, one string per row, as
-    /// ordinary body text.
-    fn painted(rows: &[&str], width: u16) -> Buffer {
-        let mut buf = Buffer::empty(Rect::new(0, 0, width, rows.len() as u16));
-        for (y, row) in rows.iter().enumerate() {
-            buf.set_string(0, y as u16, row, Style::default());
-        }
-        buf
-    }
-
-    /// Paint `rows` the way the renderer paints a chip: the leading indent stays
-    /// plain and the label itself carries [`chip_style`], which is what
-    /// [`find_chip_runs`] keys on.
-    fn painted_as_chips(rows: &[&str], width: u16) -> Buffer {
+    /// A pane of messages drawn the way the chat screens draw them, one header
+    /// row each, with its chips linked. Returns the drawn rows.
+    fn linked_pane(
+        messages: &[ChatMessage<'_>],
+        width: u16,
+        height: u16,
+        clip: i32,
+    ) -> Vec<String> {
         let theme = Theme::cyber();
-        let mut buf = Buffer::empty(Rect::new(0, 0, width, rows.len() as u16));
-        for (y, row) in rows.iter().enumerate() {
-            let indent = row.len() - row.trim_start().len();
-            buf.set_string(0, y as u16, &row[..indent], Style::default());
-            buf.set_string(
-                indent as u16,
-                y as u16,
-                row.trim_start(),
-                chip_style(&theme),
-            );
+        let layout = BodyLayout::new(usize::from(width) - 4);
+        let pane = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(pane);
+        let mut y = -clip;
+        let mut tops = Vec::new();
+        for msg in messages {
+            tops.push(y + 1);
+            for (n, line) in body_lines(*msg, layout, &theme).iter().enumerate() {
+                if let Ok(row) = u16::try_from(y + 1 + n as i32) {
+                    if row < height {
+                        buf.set_line(LIST_GUTTER as u16, row, line, width);
+                    }
+                }
+            }
+            y += i32::from(message_height(*msg, layout, 1));
         }
-        buf
+        for (msg, top) in messages.iter().zip(tops) {
+            link_chips(&mut buf, pane, top, *msg, layout);
+        }
+        (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
     }
 
-    fn chip(label: &str, url: &str) -> ChipLink {
-        ChipLink {
-            label: label.to_string(),
-            url: url.to_string(),
+    fn with_image(url: &str) -> MessageExtras {
+        MessageExtras {
+            image_url: Some(url.into()),
+            ..MessageExtras::default()
         }
-    }
-
-    #[test]
-    fn apply_chip_links_wraps_the_chip_and_skips_its_trailing_cells() {
-        let mut buf = painted_as_chips(&["  hello", "  [image]"], 20);
-        let area = buf.area;
-        let chips = vec![chip(IMAGE_CHIP, "https://cdn.example/pic.png")];
-        assert_eq!(apply_chip_links(&mut buf, area, &chips, &Theme::cyber()), 1);
-
-        let first = buf.cell((2, 1)).unwrap().symbol().to_string();
-        assert_eq!(
-            first,
-            osc8("https://cdn.example/pic.png", IMAGE_CHIP),
-            "the first cell carries the whole atomic sequence",
-        );
-        for x in 3..(2 + IMAGE_CHIP.len() as u16) {
-            assert!(
-                buf.cell((x, 1)).unwrap().diff_option == CellDiffOption::Skip,
-                "cell {x} is skipped"
-            );
-        }
-        assert!(
-            buf.cell((1, 1)).unwrap().diff_option != CellDiffOption::Skip,
-            "the indent is untouched"
-        );
     }
 
     #[test]
-    fn apply_chip_links_matches_each_chip_to_its_own_url() {
-        let mut buf = painted_as_chips(&["  [image]", "  [gif]", "  [image]"], 20);
-        let area = buf.area;
-        let chips = vec![
-            chip(IMAGE_CHIP, "https://cdn.example/1.png"),
-            chip(GIF_CHIP, "https://cdn.example/a.gif"),
-            chip(IMAGE_CHIP, "https://cdn.example/2.png"),
+    fn every_chip_opens_its_own_messages_attachment() {
+        let (one, two) = (
+            with_image("https://cdn.example/1.png"),
+            with_image("https://cdn.example/2.png"),
+        );
+        let gif = MessageExtras {
+            gif_url: Some("https://cdn.example/a.gif".into()),
+            ..MessageExtras::default()
+        };
+        // The second message draws a chip of its own out of inline markdown, in
+        // the colours of a real one. It used to be paired with the next link.
+        let plain = MessageExtras::default();
+        let messages = [
+            ChatMessage::new("alice", "look", &one),
+            ChatMessage::new("eve", "[`[image]`](https://x)", &plain),
+            ChatMessage::new("bob", "holiday", &two),
+            ChatMessage::new("bob", "", &gif),
         ];
-        assert_eq!(apply_chip_links(&mut buf, area, &chips, &Theme::cyber()), 3);
-        for (y, url) in [
-            (0, "https://cdn.example/1.png"),
-            (1, "https://cdn.example/a.gif"),
-            (2, "https://cdn.example/2.png"),
-        ] {
-            let cell = buf.cell((2, y)).unwrap().symbol().to_string();
-            assert!(cell.contains(url), "row {y} should link {url}: {cell:?}");
-        }
+        let rows = linked_pane(&messages, 30, 10, 0);
+        let find = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap();
+        assert!(rows[find("look") + 1].contains(&osc8("https://cdn.example/1.png", IMAGE_CHIP)));
+        assert!(rows[find("holiday") + 1].contains(&osc8("https://cdn.example/2.png", IMAGE_CHIP)));
+        assert!(rows
+            .iter()
+            .any(|r| r.contains(&osc8("https://cdn.example/a.gif", GIF_CHIP))));
+        let links = rows
+            .iter()
+            .filter(|r| r.contains("\u{1b}]8;;https"))
+            .count();
+        assert_eq!(links, 3, "{rows:?}");
+    }
+
+    #[test]
+    fn a_message_cut_by_the_top_edge_keeps_its_visible_links() {
+        let (one, two) = (
+            with_image("https://cdn.example/1.png"),
+            with_image("https://cdn.example/2.png"),
+        );
+        let messages = [
+            ChatMessage::new("alice", "first", &one),
+            ChatMessage::new("bob", "second", &two),
+        ];
+        // The header and text of the first message are above the pane.
+        let rows = linked_pane(&messages, 30, 4, 2);
+        assert!(rows[0].contains("https://cdn.example/1.png"), "{rows:?}");
+        assert!(rows[3].contains("https://cdn.example/2.png"), "{rows:?}");
+        // And all of it above the pane links nothing in its place.
+        let rows = linked_pane(&messages, 30, 3, 3);
+        assert!(!rows.concat().contains("1.png"), "{rows:?}");
+        assert!(rows[2].contains("https://cdn.example/2.png"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_chip_with_wide_letters_or_no_address() {
+        let track = |src: &str| MessageExtras {
+            audio_attachment: Some(AudioAttachment {
+                src: src.into(),
+                ..track("漢字", "歌", None)
+            }),
+            ..MessageExtras::default()
+        };
+        let extras = track("https://youtu.be/dQw4w9WgXcQ");
+        let rows = linked_pane(&[ChatMessage::new("neo", "", &extras)], 40, 3, 0);
+        assert!(rows[1].contains("https://youtu.be/dQw4w9WgXcQ"), "{rows:?}");
+        let extras = track("  ");
+        let rows = linked_pane(&[ChatMessage::new("neo", "", &extras)], 40, 3, 0);
+        assert!(!rows.concat().contains('\u{1b}'), "{rows:?}");
     }
 
     #[test]
@@ -2909,9 +2827,8 @@ mod tests {
 
     #[test]
     fn a_chip_cut_by_the_cap_is_not_offered_for_linking() {
-        // apply_chip_links pairs the chips it is given against the runs it finds
-        // on screen. A chip listed but not drawn would shift every later chip
-        // onto another message's URL.
+        // A chip listed but not drawn would be linked onto whatever took its
+        // place.
         let extras = MessageExtras {
             image_url: Some("https://cdn.example/pic.png".into()),
             ..MessageExtras::default()
@@ -2960,88 +2877,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_chip_links_pairs_from_the_top_so_a_scrolled_pane_stays_correct() {
-        // The caller hands over the chips of the messages the list drew, starting
-        // at its scroll offset, so the visible chips are a PREFIX of that slice
-        // and the bottom row may be cut off. Pairing from the bottom instead
-        // would give row 0 the URL of a message further down the thread.
-        let mut buf = painted_as_chips(&["  [image]", "  [image]"], 20);
-        let area = buf.area;
-        let chips = vec![
-            chip(IMAGE_CHIP, "https://cdn.example/1.png"),
-            chip(IMAGE_CHIP, "https://cdn.example/2.png"),
-            chip(IMAGE_CHIP, "https://cdn.example/cut-off.png"),
-        ];
-        assert_eq!(apply_chip_links(&mut buf, area, &chips, &Theme::cyber()), 2);
-        assert!(buf
-            .cell((2, 0))
-            .unwrap()
-            .symbol()
-            .contains("https://cdn.example/1.png"));
-        assert!(buf
-            .cell((2, 1))
-            .unwrap()
-            .symbol()
-            .contains("https://cdn.example/2.png"));
-    }
-
-    #[test]
-    fn apply_chip_links_ignores_body_text_that_merely_looks_like_a_chip() {
-        // A message whose content is literally "[image]" is drawn as plain body
-        // text. Counting it as a run would shift the real chip below it onto the
-        // wrong URL, so the style check has to reject it.
-        let theme = Theme::cyber();
-        let mut buf = painted(&["  [image]"], 20);
-        buf.set_string(0, 0, "  ", Style::default());
-        let area = buf.area;
-        let chips = vec![chip(IMAGE_CHIP, "https://cdn.example/real.png")];
-        assert_eq!(apply_chip_links(&mut buf, area, &chips, &theme), 0);
-        assert_eq!(
-            buf.cell((2, 0)).unwrap().symbol(),
-            "[",
-            "plain text is left exactly as drawn",
-        );
-    }
-
-    #[test]
-    fn apply_chip_links_stops_rather_than_linking_the_wrong_url() {
-        // The buffer disagrees with the chip list, so nothing may be linked to a
-        // target the reader cannot see.
-        let mut buf = painted_as_chips(&["  [gif]"], 20);
-        let area = buf.area;
-        let chips = vec![chip(IMAGE_CHIP, "https://cdn.example/pic.png")];
-        assert_eq!(apply_chip_links(&mut buf, area, &chips, &Theme::cyber()), 0);
-        assert_eq!(buf.cell((2, 0)).unwrap().symbol(), "[");
-    }
-
-    #[test]
-    fn apply_chip_links_ignores_a_chip_outside_the_pane() {
-        let mut buf = painted_as_chips(&["  [image]", "  [image]"], 20);
-        // Only the first row is the message pane.
-        let area = Rect::new(0, 0, 20, 1);
-        let chips = vec![chip(IMAGE_CHIP, "https://cdn.example/1.png")];
-        assert_eq!(apply_chip_links(&mut buf, area, &chips, &Theme::cyber()), 1);
-        assert_eq!(
-            buf.cell((2, 1)).unwrap().symbol(),
-            "[",
-            "the row below the pane is untouched",
-        );
-    }
-
-    #[test]
-    fn apply_chip_links_is_a_noop_without_chips_or_with_an_empty_url() {
-        let theme = Theme::cyber();
-        let mut buf = painted_as_chips(&["  [image]"], 20);
-        let area = buf.area;
-        assert_eq!(apply_chip_links(&mut buf, area, &[], &theme), 0);
-        assert_eq!(
-            apply_chip_links(&mut buf, area, &[chip(IMAGE_CHIP, "   ")], &theme),
-            0
-        );
-        assert_eq!(buf.cell((2, 0)).unwrap().symbol(), "[");
-    }
-
-    #[test]
     fn a_message_pane_renders_end_to_end() {
         // The whole path through a real terminal buffer: wrapped text, a chip,
         // and the hyperlink overlay on top.
@@ -3052,17 +2887,21 @@ mod tests {
         };
         let msg = ChatMessage::new("neo", "look at this thing I found", &e);
         let width = 20u16;
-        let body = layout(usize::from(width) - INDENT.len());
+        let body = layout(usize::from(width) - LIST_GUTTER - INDENT.len());
         let lines = body_lines(msg, body, &theme);
-        let chips = message_chips(msg, body);
 
         let backend = ratatui::backend::TestBackend::new(width, lines.len() as u16);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
             .draw(|f| {
                 let area = f.area();
-                f.render_widget(ratatui::widgets::Paragraph::new(lines.clone()), area);
-                apply_chip_links(f.buffer_mut(), area, &chips, &theme);
+                let inset = Rect {
+                    x: LIST_GUTTER as u16,
+                    width: area.width - LIST_GUTTER as u16,
+                    ..area
+                };
+                f.render_widget(ratatui::widgets::Paragraph::new(lines.clone()), inset);
+                assert_eq!(link_chips(f.buffer_mut(), area, 0, msg, body), 1);
             })
             .unwrap();
 
