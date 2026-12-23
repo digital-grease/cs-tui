@@ -745,7 +745,7 @@ fn entry_item(entry: &Entry, width: u16, theme: &Theme, image_rows: u16) -> List
             if !title.is_empty() {
                 lines.push(Line::from(Span::styled(
                     super::text::first_line_truncated(title, 200),
-                    theme.accent_style(),
+                    theme.title_style(),
                 )));
             }
         }

@@ -951,7 +951,7 @@ fn thread_item<'a>(t: &'a GuildThread, theme: &Theme) -> ListItem<'a> {
             if !title.is_empty() {
                 lines.push(Line::from(Span::styled(
                     super::text::first_line_truncated(title, 200),
-                    theme.accent_style(),
+                    theme.title_style(),
                 )));
             }
         }

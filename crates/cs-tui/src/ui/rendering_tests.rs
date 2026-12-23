@@ -3,18 +3,21 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::style::{Color, Modifier};
 use ratatui::{Frame, Terminal};
 use ratatui_image::picker::Picker;
 use serde_json::{from_value, json, Value};
 
 use super::circ::CircScreen;
 use super::cmail::CmailScreen;
+use super::feed::FeedScreen;
+use super::guild_detail::GuildScreen;
 use super::journal::JournalScreen;
 use super::post_detail::PostDetailScreen;
 use super::profile::ProfileScreen;
 use super::programs::ProgramsScreen;
 use super::search::SearchScreen;
-use super::theme::Theme;
+use super::theme::{Theme, ThemeKind};
 
 /// Draw one frame. Returns what the app drew and what the terminal was sent.
 fn draw(w: u16, h: u16, f: impl Fn(&mut Frame<'_>)) -> (Buffer, Buffer) {
@@ -377,4 +380,64 @@ fn the_end_of_a_long_note_can_be_reached() {
     assert!(!shows(&s, "line 59."), "it stops at the end");
     s.handle_key(press(KeyCode::Down));
     assert!(shows(&s, "line 0."), "the next note starts at its top");
+}
+
+/// The colour and weight a piece of text was drawn in.
+fn look(buf: &Buffer, text: &str) -> (Color, bool) {
+    let rows = rows(buf);
+    let (y, row) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.contains(text))
+        .unwrap_or_else(|| panic!("{text} is not on screen: {rows:#?}"));
+    let x = row[..row.find(text).expect("found above")].chars().count();
+    let cell = &buf[(x as u16, y as u16)];
+    (cell.fg, cell.modifier.contains(Modifier::BOLD))
+}
+
+#[test]
+fn a_title_stands_apart_from_its_author_and_its_text_in_every_theme() {
+    // Two posts, since a list draws its selected row in bold throughout.
+    let posts: Vec<cs_api::Entry> = ["first", "second"]
+        .map(|id| {
+            from_value(json!({
+                "postId": id, "authorId": "a", "authorUsername": format!("eve-{id}"),
+                "title": format!("Title {id}"), "content": format!("Body {id}"),
+                "guildId": "g", "guildSlug": "owls", "isGuildThread": true,
+            }))
+            .expect("entry")
+        })
+        .to_vec();
+    let mut feed = FeedScreen::new();
+    feed.apply_initial(Ok((posts.clone(), None)));
+    let mut guild = GuildScreen::new("owls".into());
+    let threads = posts
+        .iter()
+        .cloned()
+        .map(|entry| cs_api::GuildThread { entry });
+    guild.apply_threads_initial(Ok((threads.collect(), None)));
+    let detail = PostDetailScreen::new(posts[1].clone());
+
+    for kind in ThemeKind::ALL {
+        let theme = kind.theme();
+        let screens = [
+            (
+                "feed",
+                draw(80, 24, |f| {
+                    feed.render(f, f.area(), &theme, None);
+                }),
+            ),
+            ("guild", draw(80, 24, |f| guild.render(f, f.area(), &theme))),
+            (
+                "post",
+                draw(80, 24, |f| detail.render(f, f.area(), &theme, false, None)),
+            ),
+        ];
+        for (screen, (buf, _)) in screens {
+            let at = format!("{screen} in {}", kind.name());
+            let title = look(&buf, "Title second");
+            assert_ne!(title.0, look(&buf, "@eve-second").0, "author, {at}");
+            assert_ne!(title, look(&buf, "Body second"), "text, {at}");
+        }
+    }
 }

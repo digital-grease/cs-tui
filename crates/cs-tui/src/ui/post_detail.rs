@@ -1355,7 +1355,7 @@ impl PostDetailScreen {
             if !title.is_empty() {
                 lines.push(Line::from(Span::styled(
                     title.to_string(),
-                    theme.accent_style(),
+                    theme.title_style(),
                 )));
             }
         }

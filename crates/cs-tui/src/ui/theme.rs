@@ -175,6 +175,15 @@ impl Theme {
             .add_modifier(Modifier::BOLD)
     }
 
+    /// A post's own title: the text colour, in bold. The author's name beside it
+    /// takes the accent, so the title must not, and `heading` is no help since
+    /// most palettes set it to the accent.
+    pub fn title_style(&self) -> Style {
+        Style::default()
+            .fg(self.foreground)
+            .add_modifier(Modifier::BOLD)
+    }
+
     /// Bold style for panel/screen titles. Same weight as `accent_style` but its
     /// own color slot, so a palette (e.g. `vapor`) can give titles a distinct
     /// hue from inline emphasis.
